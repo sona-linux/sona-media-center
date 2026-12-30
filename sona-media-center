@@ -8399,6 +8399,7 @@ def run_gui():
             self.scanning = None      # set while the Music folder is looked through
             self.lib_trail = []       # where Music Library is: artist, album, search
             self.books = None         # the Audiobooks folder's books, once looked at
+            self.sort_source = None   # the wait before they are sorted anew
             self.cd = None            # the CD's tracks and names, once read
             self.ripping = None       # a list holding True while ripping; set to stop
             self.yt_trail = []        # YouTube lists opened: (title, rows, is a search)
@@ -15466,9 +15467,20 @@ def run_gui():
 
         def books_sort_changed(self):
             self.keep_pref("audiobook_sort", self.ab_sort.get_active_id())
+            # The list follows a moment later, once your choice has been
+            # said. Linda takes only the newest few of the changes that a
+            # program tells of at one time: a list filled together with the
+            # choice pushed the choice out, and she said nothing.
+            if self.sort_source:
+                GLib.source_remove(self.sort_source)
+            self.sort_source = GLib.timeout_add(500, self.sort_settled)
+
+        def sort_settled(self):
+            self.sort_source = None
             # (Books that are still being looked for come in the new order.)
             if self.books is not None:
                 self.show_books()
+            return False
 
         def refresh_books(self, speak=False):
             if speak and not os.path.isdir(AUDIOBOOK_DIR):

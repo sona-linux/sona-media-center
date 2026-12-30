@@ -181,12 +181,17 @@ def tools(Gtk):
             time.sleep(0.02)
         return bool(until())
 
+    def pause(seconds):
+        """The program goes on by itself for this long."""
+        end = time.time() + seconds
+        wait(lambda: time.time() >= end, seconds + 1)
+
     win = [w for w in Gtk.Window.list_toplevels() if hasattr(w, "ab_list")][-1]
     said = []
     win.say = lambda text, *a, **k: said.append(text)
     lines = lambda: [r.get_accessible().get_name() for r in win.ab_list.get_children()]
     names = lambda: [r.item["book"]["title"] for r in win.ab_list.get_children() if getattr(r, "item", None)]
-    return wait, win, said, lines, names
+    return wait, pause, win, said, lines, names
 
 
 def saved_order():
@@ -197,7 +202,7 @@ def saved_order():
 def look():
     """In place of Gtk.main: the Audiobooks page of the window that was made."""
     from gi.repository import Gtk
-    wait, win, said, lines, names = tools(Gtk)
+    wait, pause, win, said, lines, names = tools(Gtk)
     page = win.page_of["audiobooks"]
     sort = page.tab_stops[-1]
     check("the choice is the last stop on the page, and the list still the first",
@@ -205,6 +210,7 @@ def look():
     # A choice made before the books have been looked for must not say
     # that there are none.
     sort.emit("move-active", Gtk.ScrollType.STEP_DOWN)
+    pause(0.6)
     check("nothing is said about books before they are looked for", lines() == [], lines())
     sort.emit("move-active", Gtk.ScrollType.STEP_UP)
 
@@ -220,9 +226,14 @@ def look():
           focus.get_accessible().get_name() == "Sort your books by: Title", focus.get_accessible().get_name())
     win.ab_list.select_row(win.ab_list.get_row_at_index(5))
     sort.emit("move-active", Gtk.ScrollType.STEP_DOWN)       # what the Down key does
-    check("choosing Author sorts them at once", names() == BY_AUTHOR, names())
-    check("and it says so", focus.get_accessible().get_name() == "Sort your books by: Author",
+    check("choosing Author says so", focus.get_accessible().get_name() == "Sort your books by: Author",
           focus.get_accessible().get_name())
+    # Linda takes only the newest few of the changes that come at one time.
+    # A list that is filled together with the choice makes her drop the
+    # choice, and she says nothing.
+    pause(0.3)
+    check("the list waits until that has been said", names() == BY_TITLE, names())
+    check("then the books are sorted", wait(lambda: names() == BY_AUTHOR), names())
     check("each line says who the book is by", lines()[2] == "Dune, by Frank Herbert, 2 parts, 4 seconds"
           and lines()[7].startswith("Ghost Stories, by various authors, 3 parts"), lines())
     check("or that this isn't known", lines()[-1].startswith("Unnamed CD, author unknown, "), lines()[-1])
@@ -231,6 +242,21 @@ def look():
         Gtk.main_iteration()
     check("the keyboard stays on the choice", win.get_focus() is focus, win.get_focus())
     check("it is remembered", saved_order() == "author", saved_order())
+
+    sort.emit("move-active", Gtk.ScrollType.STEP_UP)
+    win.ab_list.get_row_at_index(3).grab_focus()
+    check("whoever is in the list before it is sorted stays in it, at its top",
+          wait(lambda: names() == BY_TITLE and win.get_focus() is win.ab_list.get_row_at_index(0)),
+          (names(), win.get_focus()))
+    sort.emit("move-active", Gtk.ScrollType.STEP_DOWN)
+    sort.emit("move-active", Gtk.ScrollType.STEP_UP)
+    sort.emit("move-active", Gtk.ScrollType.STEP_DOWN)
+    filled = []
+    fill, win.fill = win.fill, lambda *a, **k: (filled.append(1), fill(*a, **k))
+    pause(1)
+    win.fill = fill
+    check("quick changes fill the list once, for the last of them",
+          names() == BY_AUTHOR and len(filled) == 1, (names(), len(filled)))
 
     played = []
     win.play_queue = lambda items, index=0, start=0: played.append(([i["source"] for i in items], index, start))
@@ -255,13 +281,14 @@ def look():
 def look_again():
     """The next time the window opens."""
     from gi.repository import Gtk
-    wait, win, said, lines, names = tools(Gtk)
+    wait, pause, win, said, lines, names = tools(Gtk)
     sort = win.page_of["audiobooks"].tab_stops[-1]
     win.go_to("audiobooks")
     check("next time they are still by author", wait(lambda: names() == BY_AUTHOR), names())
     check("and the choice says so", sort.get_active_text() == "Author", sort.get_active_text())
     sort.emit("move-active", Gtk.ScrollType.STEP_UP)
-    check("Title brings the old order back", names() == BY_TITLE and "Dune, 2 parts, 4 seconds" in lines(), lines())
+    check("Title brings the old order back",
+          wait(lambda: names() == BY_TITLE) and "Dune, 2 parts, 4 seconds" in lines(), lines())
     check("which is remembered too", saved_order() == "title", saved_order())
 
 
