@@ -8359,6 +8359,9 @@ def run_gui():
             here = len(stops) - 1 if not back else 0
         stop = stops[(here + (-1 if back else 1)) % len(stops)]
         if isinstance(stop, Gtk.ListBox):
+            # A list that is about to change does it first: Orca doesn't
+            # always say so when the line under the keyboard changes.
+            getattr(stop, "settle", lambda: None)()
             row = stop.get_selected_row() or stop.get_row_at_index(0)
             (row or stop).grab_focus()
         else:
@@ -15462,6 +15465,7 @@ def run_gui():
             box.pack_start(self.ab_sort, False, False, 0)
             page.pack_start(box, False, False, 0)
             self.ab_sort.connect("changed", lambda c: self.books_sort_changed())
+            self.ab_list.settle = self.sort_now
             self.add_tab(page, "_Audiobooks", [self.ab_list] + btns + [self.ab_sort], "audiobooks")
             page.on_show = lambda: self.refresh_books(False)
 
@@ -15470,10 +15474,11 @@ def run_gui():
             # The list follows a moment later, once your choice has been
             # said. Linda takes only the newest few of the changes that a
             # program tells of at one time: a list filled together with the
-            # choice pushed the choice out, and she said nothing.
+            # choice pushed the choice out, and she said nothing. (A busy
+            # computer needed more than half a second for it.)
             if self.sort_source:
                 GLib.source_remove(self.sort_source)
-            self.sort_source = GLib.timeout_add(500, self.sort_settled)
+            self.sort_source = GLib.timeout_add(1000, self.sort_settled)
 
         def sort_settled(self):
             self.sort_source = None
@@ -15481,6 +15486,12 @@ def run_gui():
             if self.books is not None:
                 self.show_books()
             return False
+
+        def sort_now(self):
+            """The keyboard comes into the list (cycle_focus): no more waiting."""
+            if self.sort_source:
+                GLib.source_remove(self.sort_source)
+                self.sort_settled()
 
         def refresh_books(self, speak=False):
             if speak and not os.path.isdir(AUDIOBOOK_DIR):

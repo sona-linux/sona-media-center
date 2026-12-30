@@ -201,7 +201,7 @@ def saved_order():
 
 def look():
     """In place of Gtk.main: the Audiobooks page of the window that was made."""
-    from gi.repository import Gtk
+    from gi.repository import Gdk, Gtk
     wait, pause, win, said, lines, names = tools(Gtk)
     page = win.page_of["audiobooks"]
     sort = page.tab_stops[-1]
@@ -210,7 +210,7 @@ def look():
     # A choice made before the books have been looked for must not say
     # that there are none.
     sort.emit("move-active", Gtk.ScrollType.STEP_DOWN)
-    pause(0.6)
+    pause(1.2)
     check("nothing is said about books before they are looked for", lines() == [], lines())
     sort.emit("move-active", Gtk.ScrollType.STEP_UP)
 
@@ -231,7 +231,7 @@ def look():
     # Linda takes only the newest few of the changes that come at one time.
     # A list that is filled together with the choice makes her drop the
     # choice, and she says nothing.
-    pause(0.3)
+    pause(0.7)
     check("the list waits until that has been said", names() == BY_TITLE, names())
     rows = win.ab_list.get_children()
     check("then the books are sorted", wait(lambda: names() == BY_AUTHOR), names())
@@ -258,10 +258,36 @@ def look():
     sort.emit("move-active", Gtk.ScrollType.STEP_DOWN)
     filled = []
     show, win.show_books = win.show_books, lambda *a, **k: (filled.append(1), show(*a, **k))
-    pause(1)
+    pause(1.5)
     win.show_books = show
     check("quick changes sort the list once, for the last of them",
           names() == BY_AUTHOR and len(filled) == 1, (names(), len(filled)))
+
+    # Down, Tab, Tab, faster than the list follows the choice. Orca doesn't
+    # always say so when the line under the keyboard changes: she had read
+    # one book, and Enter would have played another.
+    def tab(back):
+        shift = Gdk.ModifierType.SHIFT_MASK if back else Gdk.ModifierType(0)
+        win.on_window_key(win, types.SimpleNamespace(
+            keyval=Gdk.KEY_ISO_Left_Tab if back else Gdk.KEY_Tab, state=shift))
+
+    came = []
+    win.connect("set-focus", lambda w, f: f and came.append(f.get_accessible().get_name()))
+    for change, key, back, first, order in (
+            (Gtk.ScrollType.STEP_UP, "Tab", False, "A Diary, 2 seconds", BY_TITLE),
+            (Gtk.ScrollType.STEP_DOWN, "Shift+Tab", True, "Emma, by Jane Austen, 2 seconds", BY_AUTHOR)):
+        sort.grab_focus()
+        win.ab_list.select_row(win.ab_list.get_row_at_index(4))
+        sort.emit("move-active", change)
+        for _ in range(10):
+            if win.ab_list.get_focus_child() is None:
+                tab(back)
+        check(f"whoever comes into the list with {key} at once finds it sorted, and is read its first book",
+              names() == order and came[-1] == first, (names(), came))
+        there = len(came)
+        pause(1.3)
+        check("and nothing changes there later", names() == order and len(came) == there
+              and win.get_focus() is win.ab_list.get_row_at_index(0), (names(), came[there:]))
 
     played = []
     win.play_queue = lambda items, index=0, start=0: played.append(([i["source"] for i in items], index, start))
