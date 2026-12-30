@@ -15530,11 +15530,29 @@ def run_gui():
                     bits.append(f"stopped {how_long(done_secs)} in")
                 items.append({"name": b["title"], "about": ", ".join(x for x in bits if x),
                               "book": b})
-            self.fill(self.ab_list, items, "No audiobooks yet. Put each book in its own "
-                      "folder inside the Audiobooks folder in your home folder, then press "
-                      "Look for new books.")
-            if 0 < keep < len(items):
-                self.ab_list.select_row(self.ab_list.get_row_at_index(keep))
+            lb, rows = self.ab_list, self.ab_list.get_children()
+            if not items or len(rows) != len(items) or rows[0].item is None:
+                self.fill(lb, items, "No audiobooks yet. Put each book in its own "
+                          "folder inside the Audiobooks folder in your home folder, then press "
+                          "Look for new books.")
+                if 0 < keep < len(items):
+                    lb.select_row(lb.get_row_at_index(keep))
+                return
+            # As many books as before: the lines stay, and those that say
+            # something else get their new text. Linda has to take in every
+            # line that goes or comes, and says nothing until she is
+            # through: with 300 books made anew, that was seven seconds.
+            for row, item in zip(rows, items):
+                row.item = item
+                text = ", ".join(x for x in (item["name"], item["about"]) if x)
+                if row.get_child().get_text() != text:
+                    row.get_child().set_text(text)
+                    row.get_accessible().set_name(text)
+            lb.select_row(rows[keep])
+            if lb.get_focus_child() is not None:
+                rows[keep].grab_focus()
+            elif not keep and lb.get_adjustment():
+                lb.get_adjustment().set_value(0)
 
         def book_play(self, from_start=False):
             item = self.selected_on(self.ab_list)

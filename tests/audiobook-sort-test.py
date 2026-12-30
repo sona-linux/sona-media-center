@@ -233,7 +233,12 @@ def look():
     # choice, and she says nothing.
     pause(0.3)
     check("the list waits until that has been said", names() == BY_TITLE, names())
+    rows = win.ab_list.get_children()
     check("then the books are sorted", wait(lambda: names() == BY_AUTHOR), names())
+    # Lines made anew kept Linda silent for seconds in a long list.
+    check("in the lines that are there already", win.ab_list.get_children() == rows)
+    check("which show what they say", [r.get_child().get_text() for r in rows] == lines(),
+          [r.get_child().get_text() for r in rows])
     check("each line says who the book is by", lines()[2] == "Dune, by Frank Herbert, 2 parts, 4 seconds"
           and lines()[7].startswith("Ghost Stories, by various authors, 3 parts"), lines())
     check("or that this isn't known", lines()[-1].startswith("Unnamed CD, author unknown, "), lines()[-1])
@@ -252,10 +257,10 @@ def look():
     sort.emit("move-active", Gtk.ScrollType.STEP_UP)
     sort.emit("move-active", Gtk.ScrollType.STEP_DOWN)
     filled = []
-    fill, win.fill = win.fill, lambda *a, **k: (filled.append(1), fill(*a, **k))
+    show, win.show_books = win.show_books, lambda *a, **k: (filled.append(1), show(*a, **k))
     pause(1)
-    win.fill = fill
-    check("quick changes fill the list once, for the last of them",
+    win.show_books = show
+    check("quick changes sort the list once, for the last of them",
           names() == BY_AUTHOR and len(filled) == 1, (names(), len(filled)))
 
     played = []
@@ -273,6 +278,19 @@ def look():
     check("and the books are counted", said[-1:] == ["12 audiobooks."], said)
     check("a line still says where you stopped",
           "Dune, by Frank Herbert, 2 parts, 4 seconds, stopped 3 seconds in" in lines(), lines())
+
+    rows, changed = win.ab_list.get_children(), []
+    for r in rows:
+        r.get_child().connect("notify::label", lambda *a: changed.append(1))
+    win.ab_list.select_row(rows[3])
+    rows[3].grab_focus()
+    win.refresh_books(True)
+    said.clear()
+    wait(lambda: said)
+    pause(0.3)
+    check("looking again without anything new leaves the lines alone",
+          said == ["12 audiobooks."] and win.ab_list.get_children() == rows and not changed, (said, len(changed)))
+    check("and the keyboard on the line where it was", win.get_focus() is rows[3], win.get_focus())
     os.remove(os.path.join(mc.AUDIOBOOK_DIR, "Persuasion.mp3"))
     os.remove(mc.AUDIOBOOK_STATE)
     win.destroy()
