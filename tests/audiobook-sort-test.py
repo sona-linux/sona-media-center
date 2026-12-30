@@ -137,9 +137,35 @@ SHELF = ["Douglas Adams", "Austen, Jane", "Karel \u010capek", "Arthur Conan Doyl
          "Edward St. Aubyn", "J. R. R. Tolkien", "Various Artists", "various authors", "Kurt Vonnegut, Jr."]
 got = sorted(reversed(SHELF), key=mc.last_name_first)
 check("names are filed as in a library", got == SHELF, got)
-check("one person written two ways is at one place",
-      mc.last_name_first("Frank Herbert") == mc.last_name_first("Herbert, Frank"))
-for odd in ("", " ", ",", "&", "Jr.", "Plato", "12", "\u6751\u4e0a\u6625\u6a39"):
+for ways in (("Frank Herbert", "Herbert, Frank", "FRANK HERBERT"),
+             ("Gabriel Garc\u00eda M\u00e1rquez", "Garc\u00eda M\u00e1rquez, Gabriel", "Garcia Marquez, Gabriel"),
+             ("J. R. R. Tolkien", "J.R.R. Tolkien", "Tolkien, J.R.R.", "Tolkien, J. R. R."),
+             ("Ursula K. Le Guin", "Ursula K Le Guin", "Le Guin, Ursula K."),
+             ("Martin Luther King Jr.", "Martin Luther King, Jr.", "King, Martin Luther, Jr.",
+              "King, Jr., Martin Luther"),
+             ("Daphne du Maurier", "du Maurier, Daphne"),
+             ("Oliver Sacks", "Oliver Sacks, Ph. D.", "Sacks, Oliver, M.D."),
+             ("Jane Austen", "Austen, Jane, 1775-1817"),
+             ("Stephen King", "Stephen King, Will Patton", "Stephen King, J. K. Rowling",
+              "King, Stephen, Patton, Will", "Stephen King 1947 (read by Will Patton)")):
+    check(f"{ways[0]} is at one place, whichever way the files say it",
+          len({str(mc.last_name_first(way)) for way in ways}) == 1, [mc.last_name_first(way) for way in ways])
+for said, name in (("Arthur Conan Doyle (1859-1930)", "Arthur Conan Doyle"),
+                   ("Robert Louis Stevenson (1850-1", "Robert Louis Stevenson"),   # old tags hold 30 letters
+                   ("Arthur Conan Doyle 1859-1930", "Arthur Conan Doyle"),
+                   ("Herbert, Frank [Unabridged]", "Frank Herbert"),
+                   ("James Patterson with Maxine Paetro", "James Patterson"),
+                   ("Terry Pratchett (read by Stephen Briggs)", "Terry Pratchett"),
+                   ("Terry Pratchett Narrated by Stephen Briggs", "Terry Pratchett"),
+                   ("Terry Pratchett - Discworld 10", "Terry Pratchett"),
+                   ("Discworld 10 - Terry Pratchett", "Terry Pratchett"),
+                   ("Harry Potter - J. K. Rowling", "Harry Potter - J. K. Rowling"),
+                   ("Stephen King (Author), Will Patton (Narrator)", "Stephen King"),
+                   ("Read by Stephen Fry", "Stephen Fry")):
+    check(f"{said!r} is filed under {name}", mc.last_name_first(said) == mc.last_name_first(name)
+          and mc.last_name_first(said)[0] == mc.natural(name.split()[-1]), mc.last_name_first(said))
+for odd in ("", " ", ",", "&", "Jr.", "Plato", "12", "()", "(Plato)", "[", " - ", "with", "and and",
+            "\u6751\u4e0a\u6625\u6a39"):
     mc.last_name_first(odd)      # nothing a file may say stops the list
 
 # ----- what an earlier version kept of the files -----
@@ -186,12 +212,25 @@ def tools(Gtk):
         end = time.time() + seconds
         wait(lambda: time.time() >= end, seconds + 1)
 
+    def click(row):
+        """One click of the mouse on this line."""
+        from gi.repository import Gdk
+        place = row.get_allocation()
+        for kind in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE):
+            event = Gdk.Event.new(kind)
+            event.button.window = row.get_parent().get_window()
+            event.button.x, event.button.y = place.x + 5, place.y + place.height / 2
+            event.button.button, event.button.time = 1, Gtk.get_current_event_time()
+            event.set_device(Gdk.Display.get_default().get_default_seat().get_pointer())
+            Gtk.main_do_event(event)
+
     win = [w for w in Gtk.Window.list_toplevels() if hasattr(w, "ab_list")][-1]
     said = []
     win.say = lambda text, *a, **k: said.append(text)
     lines = lambda: [r.get_accessible().get_name() for r in win.ab_list.get_children()]
+    win.chosen = lambda: win.ab_list.get_selected_row().item["book"]["title"]
     names = lambda: [r.item["book"]["title"] for r in win.ab_list.get_children() if getattr(r, "item", None)]
-    return wait, pause, win, said, lines, names
+    return wait, pause, win, said, lines, names, click
 
 
 def saved_order():
@@ -202,7 +241,7 @@ def saved_order():
 def look():
     """In place of Gtk.main: the Audiobooks page of the window that was made."""
     from gi.repository import Gdk, Gtk
-    wait, pause, win, said, lines, names = tools(Gtk)
+    wait, pause, win, said, lines, names, click = tools(Gtk)
     page = win.page_of["audiobooks"]
     sort = page.tab_stops[-1]
     check("the choice is the last stop on the page, and the list still the first",
@@ -220,12 +259,66 @@ def look():
     check("and the lines are as they always were", before[3] == "Dune, 2 parts, 4 seconds"
           and not any(" by " in t or "author" in t for t in before), before)
 
+    # Down, Tab, Tab, faster than the list follows the choice. Orca doesn't
+    # always say so when the line under the keyboard changes: she had read
+    # one book, and Enter would have played another.
+    def tab(back):
+        shift = Gdk.ModifierType.SHIFT_MASK if back else Gdk.ModifierType(0)
+        win.on_window_key(win, types.SimpleNamespace(
+            keyval=Gdk.KEY_ISO_Left_Tab if back else Gdk.KEY_Tab, state=shift))
+
+    def move(step, count):
+        """What the arrow keys, Home and End do in the list."""
+        win.ab_list.get_selected_row().grab_focus()
+        win.ab_list.emit("move-cursor", step, count)
+
+    came = []
+    win.connect("set-focus", lambda w, f: f and came.append(f.get_accessible().get_name()))
+
+    def at_once(change, back, what, order):
+        sort.grab_focus()
+        sort.emit("move-active", change)
+        for _ in range(10):
+            if win.ab_list.get_focus_child() is None:
+                tab(back)
+        key = "Shift+Tab" if back else "Tab"
+        check(f"whoever comes into the list with {key} at once finds it sorted, and is read {what}",
+              names() == order and came[-1] == what, (names(), came))
+        there, row = len(came), win.get_focus()
+        pause(1.3)
+        check("and nothing changes there later", names() == order and len(came) == there
+              and win.get_focus() is row, (names(), came[there:]))
+
+    # The first line is chosen by the list itself. Whoever has not gone on
+    # from it comes to the new first line, anybody else to their own book.
+    UP, DOWN = Gtk.ScrollType.STEP_UP, Gtk.ScrollType.STEP_DOWN
+    LINES, ENDS = Gtk.MovementStep.DISPLAY_LINES, Gtk.MovementStep.BUFFER_ENDS
+    at_once(DOWN, False, "Emma, by Jane Austen, 2 seconds", BY_AUTHOR)
+    at_once(UP, True, "A Diary, 2 seconds", BY_TITLE)
+    played = []
+    win.play_queue = lambda items, index=0, start=0: played.append(([i["source"] for i in items], index, start))
+    win.ab_list.emit("activate-cursor-row")                  # what the Enter key does
+    check("Enter plays the first book", [p[0] for p in played] == [[os.path.join(mc.AUDIOBOOK_DIR, "A Diary.mp3")]],
+          played)
+    at_once(DOWN, True, "A Diary, author unknown, 2 seconds", BY_AUTHOR)      # you chose it by playing it
+    at_once(UP, True, "A Diary, 2 seconds", BY_TITLE)
+    move(LINES, 3)
+    at_once(DOWN, True, "Dune, by Frank Herbert, 2 parts, 4 seconds", BY_AUTHOR)
+    at_once(UP, False, "Dune, 2 parts, 4 seconds", BY_TITLE)
+    # Emma is the first of the authors. She was chosen all the same.
+    move(LINES, 1)
+    at_once(DOWN, False, "Emma, by Jane Austen, 2 seconds", BY_AUTHOR)
+    at_once(UP, False, "Emma, 2 seconds", BY_TITLE)
+    move(ENDS, -1)
+    at_once(DOWN, True, "A Diary, author unknown, 2 seconds", BY_AUTHOR)
+    at_once(UP, True, "A Diary, 2 seconds", BY_TITLE)
+
     sort.grab_focus()
     focus = win.get_focus()
     check("the choice says what it is and what is chosen",
           focus.get_accessible().get_name() == "Sort your books by: Title", focus.get_accessible().get_name())
     win.ab_list.select_row(win.ab_list.get_row_at_index(5))
-    sort.emit("move-active", Gtk.ScrollType.STEP_DOWN)       # what the Down key does
+    sort.emit("move-active", DOWN)       # what the Down key does
     check("choosing Author says so", focus.get_accessible().get_name() == "Sort your books by: Author",
           focus.get_accessible().get_name())
     # Linda takes only the newest few of the changes that come at one time.
@@ -242,20 +335,38 @@ def look():
     check("each line says who the book is by", lines()[2] == "Dune, by Frank Herbert, 2 parts, 4 seconds"
           and lines()[7].startswith("Ghost Stories, by various authors, 3 parts"), lines())
     check("or that this isn't known", lines()[-1].startswith("Unnamed CD, author unknown, "), lines()[-1])
-    check("the list begins at its top again", win.ab_list.get_selected_row().get_index() == 0)
+    # (Line 5 was chosen before. Play would start another book.)
+    check("the book you chose is still the chosen one, on its new line",
+          win.chosen() == BY_TITLE[5] == BY_AUTHOR[win.ab_list.get_selected_row().get_index()], win.chosen())
     while Gtk.events_pending():
         Gtk.main_iteration()
     check("the keyboard stays on the choice", win.get_focus() is focus, win.get_focus())
     check("it is remembered", saved_order() == "author", saved_order())
 
-    sort.emit("move-active", Gtk.ScrollType.STEP_UP)
-    win.ab_list.get_row_at_index(3).grab_focus()
-    check("whoever is in the list before it is sorted stays in it, at its top",
-          wait(lambda: names() == BY_TITLE and win.get_focus() is win.ab_list.get_row_at_index(0)),
-          (names(), win.get_focus()))
-    sort.emit("move-active", Gtk.ScrollType.STEP_DOWN)
-    sort.emit("move-active", Gtk.ScrollType.STEP_UP)
-    sort.emit("move-active", Gtk.ScrollType.STEP_DOWN)
+    for change, order, line in ((UP, BY_TITLE, 3), (DOWN, BY_AUTHOR, 0), (UP, BY_TITLE, 0)):
+        sort.emit("move-active", change)
+        book = names()[line]
+        click(win.ab_list.get_row_at_index(line))
+        check(f"a book clicked on line {line} before the list is sorted stays the chosen one",
+              win.chosen() == book and wait(lambda: names() == order and win.chosen() == book
+                                            and win.get_focus() is win.ab_list.get_selected_row()),
+              (names(), book, win.chosen()))
+    # The list would be sorted between the two clicks.
+    played.clear()
+    sort.emit("move-active", DOWN)
+    pause(0.85)
+    for _ in range(2):
+        click(win.ab_list.get_row_at_index(3))
+        pause(0.2)
+    check("a double click plays the book it began on", [os.path.dirname(p[0][0]) for p in played]
+          == [os.path.join(mc.AUDIOBOOK_DIR, "Dune")], played)
+    check("and then the list is sorted", wait(lambda: names() == BY_AUTHOR) and win.chosen() == "Dune",
+          (names(), win.chosen()))
+    sort.emit("move-active", UP)
+    wait(lambda: names() == BY_TITLE)
+    sort.grab_focus()
+    for change in (DOWN, UP, DOWN):
+        sort.emit("move-active", change)
     filled = []
     show, win.show_books = win.show_books, lambda *a, **k: (filled.append(1), show(*a, **k))
     pause(1.5)
@@ -263,38 +374,45 @@ def look():
     check("quick changes sort the list once, for the last of them",
           names() == BY_AUTHOR and len(filled) == 1, (names(), len(filled)))
 
-    # Down, Tab, Tab, faster than the list follows the choice. Orca doesn't
-    # always say so when the line under the keyboard changes: she had read
-    # one book, and Enter would have played another.
-    def tab(back):
-        shift = Gdk.ModifierType.SHIFT_MASK if back else Gdk.ModifierType(0)
-        win.on_window_key(win, types.SimpleNamespace(
-            keyval=Gdk.KEY_ISO_Left_Tab if back else Gdk.KEY_Tab, state=shift))
-
-    came = []
-    win.connect("set-focus", lambda w, f: f and came.append(f.get_accessible().get_name()))
-    for change, key, back, first, order in (
-            (Gtk.ScrollType.STEP_UP, "Tab", False, "A Diary, 2 seconds", BY_TITLE),
-            (Gtk.ScrollType.STEP_DOWN, "Shift+Tab", True, "Emma, by Jane Austen, 2 seconds", BY_AUTHOR)):
-        sort.grab_focus()
-        win.ab_list.select_row(win.ab_list.get_row_at_index(4))
-        sort.emit("move-active", change)
-        for _ in range(10):
-            if win.ab_list.get_focus_child() is None:
-                tab(back)
-        check(f"whoever comes into the list with {key} at once finds it sorted, and is read its first book",
-              names() == order and came[-1] == first, (names(), came))
-        there = len(came)
-        pause(1.3)
-        check("and nothing changes there later", names() == order and len(came) == there
-              and win.get_focus() is win.ab_list.get_row_at_index(0), (names(), came[there:]))
-
-    played = []
-    win.play_queue = lambda items, index=0, start=0: played.append(([i["source"] for i in items], index, start))
+    played.clear()
     win.ab_list.select_row(win.ab_list.get_row_at_index(2))
     win.play_selected()
     check("Enter plays the book of that line", played == [([os.path.join(mc.AUDIOBOOK_DIR, "Dune", n)
           for n in ("01.mp3", "02.mp3")], 0, 0)], played)
+    for line in (2, 0):
+        played.clear()
+        win.ab_list.select_row(win.ab_list.get_row_at_index(line))
+        sort.grab_focus()
+        for change, order in ((UP, BY_TITLE), (DOWN, BY_AUTHOR), (UP, BY_TITLE), (DOWN, BY_AUTHOR)):
+            sort.emit("move-active", change)
+            wait(lambda: names() == order)
+            page.tab_stops[1].clicked()
+        check(f"and Play from where I stopped plays {BY_AUTHOR[line]} in any order",
+              [os.path.dirname(p[0][0]) for p in played]
+              == [os.path.join(mc.AUDIOBOOK_DIR, BY_AUTHOR[line])] * 4, played)
+    # For whoever sees the screen: more books than fit in the window.
+    for n in range(60):
+        part(f"Tale {n}.mp3", artist=f"Zoe Z{99 - n}")
+    win.refresh_books()
+    bar, out_of_sight = win.ab_list.get_adjustment(), []
+    wait(lambda: len(names()) == 71 and bar.get_upper() > 2 * bar.get_page_size())
+    for line, change in ((70, UP), (0, DOWN), (50, UP), (5, DOWN)):
+        before = names()
+        win.ab_list.select_row(win.ab_list.get_row_at_index(line))
+        sort.emit("move-active", change)
+        wait(lambda: names() != before)
+        pause(0.2)
+        place = win.ab_list.get_selected_row().get_allocation()
+        if win.chosen() != before[line] or not (
+                bar.get_value() <= place.y <= place.y + place.height <= bar.get_value() + bar.get_page_size()):
+            out_of_sight.append((before[line], win.chosen(), place.y, bar.get_value()))
+    check("the book you chose is in sight after sorting", len(before) == 71 and out_of_sight == [],
+          (len(before), out_of_sight))
+    for n in range(60):
+        os.remove(os.path.join(mc.AUDIOBOOK_DIR, f"Tale {n}.mp3"))
+    win.refresh_books()
+    wait(lambda: names() == BY_AUTHOR)
+    win.ab_list.select_row(win.ab_list.get_row_at_index(2))
     with open(mc.AUDIOBOOK_STATE, "w") as f:
         json.dump({os.path.join(mc.AUDIOBOOK_DIR, "Dune"): {"file": 1, "pos": 1}}, f)
     part("Persuasion.mp3", artist="Jane Austen")
@@ -302,6 +420,15 @@ def look():
     check("a new book comes in where it belongs",
           wait(lambda: names() == ["Emma", "Persuasion"] + BY_AUTHOR[1:]), names())
     check("and the books are counted", said[-1:] == ["12 audiobooks."], said)
+    check("the one you chose stays chosen, though a new one came before it", win.chosen() == "Dune", win.chosen())
+    win.ab_list.select_row(win.ab_list.get_row_at_index(0))
+    part("Fables.mp3", artist="Aesop")
+    win.refresh_books()
+    check("also when it was the first one", wait(lambda: names()[0] == "Fables") and win.chosen() == "Emma",
+          (names(), win.chosen()))
+    os.remove(os.path.join(mc.AUDIOBOOK_DIR, "Fables.mp3"))
+    win.refresh_books()
+    wait(lambda: names()[0] == "Emma")
     check("a line still says where you stopped",
           "Dune, by Frank Herbert, 2 parts, 4 seconds, stopped 3 seconds in" in lines(), lines())
 
@@ -317,7 +444,12 @@ def look():
     check("looking again without anything new leaves the lines alone",
           said == ["12 audiobooks."] and win.ab_list.get_children() == rows and not changed, (said, len(changed)))
     check("and the keyboard on the line where it was", win.get_focus() is rows[3], win.get_focus())
+    sort.grab_focus()
+    win.ab_list.select_row(rows[1])
     os.remove(os.path.join(mc.AUDIOBOOK_DIR, "Persuasion.mp3"))
+    win.refresh_books()
+    check("when the book you chose is gone, the next one is chosen, as ever",
+          wait(lambda: names() == BY_AUTHOR) and win.chosen() == BY_AUTHOR[1], (names(), win.chosen()))
     os.remove(mc.AUDIOBOOK_STATE)
     win.destroy()
 
@@ -325,14 +457,17 @@ def look():
 def look_again():
     """The next time the window opens."""
     from gi.repository import Gtk
-    wait, pause, win, said, lines, names = tools(Gtk)
+    wait, pause, win, said, lines, names, click = tools(Gtk)
     sort = win.page_of["audiobooks"].tab_stops[-1]
     win.go_to("audiobooks")
     check("next time they are still by author", wait(lambda: names() == BY_AUTHOR), names())
     check("and the choice says so", sort.get_active_text() == "Author", sort.get_active_text())
+    click(win.ab_list.get_row_at_index(0))
+    sort.grab_focus()
     sort.emit("move-active", Gtk.ScrollType.STEP_UP)
     check("Title brings the old order back",
           wait(lambda: names() == BY_TITLE) and "Dune, 2 parts, 4 seconds" in lines(), lines())
+    check("a click on the first line chooses that book too", win.chosen() == "Emma", win.chosen())
     check("which is remembered too", saved_order() == "title", saved_order())
 
 
