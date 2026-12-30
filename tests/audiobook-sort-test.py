@@ -1,0 +1,281 @@
+# tests/audiobook-sort-test.py: the audiobooks sorted by title or by author.
+# The books are made in here: short silent MP3 files with real tags, in a
+# scratch folder. It needs Python with mutagen, as the program itself does:
+#
+#     python3 tests/audiobook-sort-test.py
+#
+# With "window" after it, it also uses the Audiobooks page of the window.
+# That needs GTK, a display nobody uses (Xvfb) and a D-Bus session of its
+# own, never the person's.
+
+import atexit
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import types
+
+import mutagen
+import mutagen.asf
+
+top = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+scratch = tempfile.mkdtemp(prefix="audiobook-sort-test-")
+atexit.register(shutil.rmtree, scratch, ignore_errors=True)
+os.environ["HOME"] = scratch
+os.environ["XDG_CONFIG_HOME"] = os.path.join(scratch, "config")
+os.environ["XDG_CACHE_HOME"] = os.path.join(scratch, "cache")
+bin_dir = os.path.join(scratch, "bin")
+os.makedirs(bin_dir)
+for name in ("mpv", "spd-say"):
+    path = os.path.join(bin_dir, name)
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\n")
+    os.chmod(path, 0o755)
+os.environ["PATH"] = bin_dir + ":" + os.environ["PATH"]
+
+loader = importlib.machinery.SourceFileLoader("media_center", os.path.join(top, "sona-media-center"))
+spec = importlib.util.spec_from_loader("media_center", loader)
+mc = importlib.util.module_from_spec(spec)
+loader.exec_module(mc)
+
+failed = []
+
+
+def check(what, ok, more=""):
+    print(("ok    " if ok else "FAIL  ") + what + (f": {more}" if more != "" and not ok else ""), flush=True)
+    if not ok:
+        failed.append(what)
+
+
+# ----- books to sort -----
+
+SILENCE = (b"\xff\xfb\x90\x00" + bytes(413)) * 80      # about two seconds of MP3
+
+
+def part(path, old_tag=b"", **tags):
+    """One sound file of a book, with these tags."""
+    path = os.path.join(mc.AUDIOBOOK_DIR, path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(SILENCE + old_tag)
+    if tags:
+        f = mutagen.File(path, easy=True)
+        f.add_tags()
+        f.update(tags)
+        f.save()
+
+
+part("Dune/01.mp3", artist="Frank Herbert")
+part("Dune/02.mp3", artist="Frank Herbert")
+part("Discworld 10 Moving Pictures.mp3", artist="Terry Pratchett")
+part("Discworld 2 The Light Fantastic.mp3", artist="Terry Pratchett")
+part("Good Omens.mp3", artist="Terry Pratchett & Neil Gaiman")
+part("The Left Hand of Darkness/01.mp3", artist="Someone Reading", albumartist="Ursula K. Le Guin")
+part("War with the Newts/01.mp3", artist="Karel \u010capek")
+# As in LibriVox's older books: no tag but the old kind, behind the sound.
+part("Emma/01.mp3", b"TAG" + b"Chapter 1".ljust(30, b"\0") + b"Jane Austen".ljust(30, b"\0") + bytes(65))
+# As in LibriVox's collections: each story by someone else.
+for n, who in enumerate(("Ambrose Bierce", "Edgar Allan Poe", "M. R. James"), 1):
+    part(f"Ghost Stories/{n}.mp3", artist=who)
+# No tags at all: a file on its own, and one in a folder. And a CD that was
+# copied without its names.
+part("A Diary.mp3")
+part("Notes/01.mp3")
+part("Unnamed CD/01.mp3", artist="Unknown Artist")
+
+BY_TITLE = ["A Diary", "Discworld 2 The Light Fantastic", "Discworld 10 Moving Pictures", "Dune", "Emma",
+            "Ghost Stories", "Good Omens", "Notes", "The Left Hand of Darkness", "Unnamed CD",
+            "War with the Newts"]
+BY_AUTHOR = ["Emma", "War with the Newts", "Dune", "The Left Hand of Darkness",
+             "Discworld 2 The Light Fantastic", "Discworld 10 Moving Pictures", "Good Omens",
+             "Ghost Stories", "A Diary", "Notes", "Unnamed CD"]
+
+
+def titles(books):
+    return [b["title"] for b in books]
+
+
+# ----- who a book is by -----
+
+books = mc.list_audiobooks()
+by = {b["title"]: b["author"] for b in books}
+check("the author is the artist a book's files name", by["Dune"] == "Frank Herbert", by["Dune"])
+check("the album artist goes before the artist, who may be the reader",
+      by["The Left Hand of Darkness"] == "Ursula K. Le Guin", by)
+check("the old kind of tag, behind the sound, counts too", by["Emma"] == "Jane Austen", by["Emma"])
+check("a collection is by various authors", by["Ghost Stories"] == "various authors", by["Ghost Stories"])
+check("a book without tags has no author, and no folder's name for one",
+      by["A Diary"] == by["Notes"] == "", (by["A Diary"], by["Notes"]))
+check("nor has one by an unknown artist", by["Unnamed CD"] == "", by["Unnamed CD"])
+part("Dune/00 Introduction.mp3", artist="Some Publisher")
+by = {b["title"]: b["author"] for b in mc.list_audiobooks()}
+check("one file that says something else changes nothing", by["Dune"] == "Frank Herbert", by["Dune"])
+os.remove(os.path.join(mc.AUDIOBOOK_DIR, "Dune/00 Introduction.mp3"))
+wma, real = mutagen.asf.ASFTags(), mutagen.File
+wma["Author"] = "Agatha Christie"
+mutagen.File = lambda *a, **k: types.SimpleNamespace(tags=wma, info=None)
+tags = mc.read_tags(os.path.join(mc.AUDIOBOOK_DIR, "Emma/01.wma"))
+check("a WMA file's own name for the author is known", tags["author"] == "Agatha Christie", tags)
+mutagen.File = real
+
+# ----- the order -----
+
+books = mc.list_audiobooks()
+check("by title is the order there always was", titles(mc.sort_audiobooks(books, "title")) == BY_TITLE,
+      titles(books))
+check("and that of someone who never chose, or chose what only a later version has",
+      titles(mc.sort_audiobooks(books, None)) == titles(mc.sort_audiobooks(books, "length")) == BY_TITLE)
+got = titles(mc.sort_audiobooks(books, "author"))
+check("by author: by last name, one author's books by title, the unknown last", got == BY_AUTHOR, got)
+SHELF = ["Douglas Adams", "Austen, Jane", "Karel \u010capek", "Arthur Conan Doyle", "Daphne du Maurier",
+         "Brian Herbert, Kevin J. Anderson", "Frank Herbert", "Martin Luther King Jr.", "KING, STEPHEN",
+         "Bessel van der Kolk, M.D.", "John le Carr\u00e9", "Le Guin, Ursula K.", "Homer Simpson and Bart Zimmer",
+         "Edward St. Aubyn", "J. R. R. Tolkien", "Various Artists", "various authors", "Kurt Vonnegut, Jr."]
+got = sorted(reversed(SHELF), key=mc.last_name_first)
+check("names are filed as in a library", got == SHELF, got)
+check("one person written two ways is at one place",
+      mc.last_name_first("Frank Herbert") == mc.last_name_first("Herbert, Frank"))
+for odd in ("", " ", ",", "&", "Jr.", "Plato", "12", "\u6751\u4e0a\u6625\u6a39"):
+    mc.last_name_first(odd)      # nothing a file may say stops the list
+
+# ----- what an earlier version kept of the files -----
+
+part("Jules Verne/Around the Moon/01.mp3", artist="Jules Verne")      # by Author, then Book
+part("Box Set/CD 1/01.mp3")                                          # Book, then CD: no tags
+mc.list_audiobooks()
+with open(mc.LIBRARY_CACHE) as f:
+    kept = json.load(f)
+for _when, info in kept.values():
+    info.pop("author", None)
+with open(mc.LIBRARY_CACHE, "w") as f:
+    json.dump(kept, f)
+read, real = [], mc.read_tags
+mc.read_tags = lambda p: (read.append(os.path.relpath(p, mc.AUDIOBOOK_DIR)), real(p))[1]
+by = {b["title"]: b["author"] for b in mc.list_audiobooks()}
+check("books an earlier version looked at have their authors", by["Dune"] == "Frank Herbert"
+      and by["Emma"] == "Jane Austen" and by["Ghost Stories"] == "various authors", by)
+check("a folder's name it kept is not taken for an author", by["Notes"] == by["A Diary"] == by["Box Set"] == "", by)
+check("but the same name in the file is", by["Jules Verne"] == "Jules Verne", by["Jules Verne"])
+check("only files that may have no name of their own are read again", sorted(read) == [
+    "A Diary.mp3", "Box Set/CD 1/01.mp3", "Jules Verne/Around the Moon/01.mp3", "Notes/01.mp3"], sorted(read))
+read.clear()
+mc.list_audiobooks()
+check("and that only once", read == [], read)
+mc.read_tags = real
+for gone in ("Jules Verne", "Box Set"):
+    shutil.rmtree(os.path.join(mc.AUDIOBOOK_DIR, gone))
+
+
+# ----- the window -----
+
+def tools(Gtk):
+    def wait(until, seconds=10):
+        end = time.time() + seconds
+        while not until() and time.time() < end:
+            while Gtk.events_pending():
+                Gtk.main_iteration()
+            time.sleep(0.02)
+        return bool(until())
+
+    win = [w for w in Gtk.Window.list_toplevels() if hasattr(w, "ab_list")][-1]
+    said = []
+    win.say = lambda text, *a, **k: said.append(text)
+    lines = lambda: [r.get_accessible().get_name() for r in win.ab_list.get_children()]
+    names = lambda: [r.item["book"]["title"] for r in win.ab_list.get_children() if getattr(r, "item", None)]
+    return wait, win, said, lines, names
+
+
+def saved_order():
+    with open(mc.PREFS) as f:
+        return json.load(f).get("audiobook_sort")
+
+
+def look():
+    """In place of Gtk.main: the Audiobooks page of the window that was made."""
+    from gi.repository import Gtk
+    wait, win, said, lines, names = tools(Gtk)
+    page = win.page_of["audiobooks"]
+    sort = page.tab_stops[-1]
+    check("the choice is the last stop on the page, and the list still the first",
+          isinstance(sort, Gtk.ComboBoxText) and page.tab_stops[0] is win.ab_list, page.tab_stops)
+    # A choice made before the books have been looked for must not say
+    # that there are none.
+    sort.emit("move-active", Gtk.ScrollType.STEP_DOWN)
+    check("nothing is said about books before they are looked for", lines() == [], lines())
+    sort.emit("move-active", Gtk.ScrollType.STEP_UP)
+
+    win.go_to("audiobooks")
+    check("the books are listed by title at first", wait(lambda: names() == BY_TITLE), names())
+    before = lines()
+    check("and the lines are as they always were", before[3] == "Dune, 2 parts, 4 seconds"
+          and not any(" by " in t or "author" in t for t in before), before)
+
+    sort.grab_focus()
+    focus = win.get_focus()
+    check("the choice says what it is and what is chosen",
+          focus.get_accessible().get_name() == "Sort your books by: Title", focus.get_accessible().get_name())
+    win.ab_list.select_row(win.ab_list.get_row_at_index(5))
+    sort.emit("move-active", Gtk.ScrollType.STEP_DOWN)       # what the Down key does
+    check("choosing Author sorts them at once", names() == BY_AUTHOR, names())
+    check("and it says so", focus.get_accessible().get_name() == "Sort your books by: Author",
+          focus.get_accessible().get_name())
+    check("each line says who the book is by", lines()[2] == "Dune, by Frank Herbert, 2 parts, 4 seconds"
+          and lines()[7].startswith("Ghost Stories, by various authors, 3 parts"), lines())
+    check("or that this isn't known", lines()[-1].startswith("Unnamed CD, author unknown, "), lines()[-1])
+    check("the list begins at its top again", win.ab_list.get_selected_row().get_index() == 0)
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+    check("the keyboard stays on the choice", win.get_focus() is focus, win.get_focus())
+    check("it is remembered", saved_order() == "author", saved_order())
+
+    played = []
+    win.play_queue = lambda items, index=0, start=0: played.append(([i["source"] for i in items], index, start))
+    win.ab_list.select_row(win.ab_list.get_row_at_index(2))
+    win.play_selected()
+    check("Enter plays the book of that line", played == [([os.path.join(mc.AUDIOBOOK_DIR, "Dune", n)
+          for n in ("01.mp3", "02.mp3")], 0, 0)], played)
+    with open(mc.AUDIOBOOK_STATE, "w") as f:
+        json.dump({os.path.join(mc.AUDIOBOOK_DIR, "Dune"): {"file": 1, "pos": 1}}, f)
+    part("Persuasion.mp3", artist="Jane Austen")
+    win.refresh_books(True)
+    check("a new book comes in where it belongs",
+          wait(lambda: names() == ["Emma", "Persuasion"] + BY_AUTHOR[1:]), names())
+    check("and the books are counted", said[-1:] == ["12 audiobooks."], said)
+    check("a line still says where you stopped",
+          "Dune, by Frank Herbert, 2 parts, 4 seconds, stopped 3 seconds in" in lines(), lines())
+    os.remove(os.path.join(mc.AUDIOBOOK_DIR, "Persuasion.mp3"))
+    os.remove(mc.AUDIOBOOK_STATE)
+    win.destroy()
+
+
+def look_again():
+    """The next time the window opens."""
+    from gi.repository import Gtk
+    wait, win, said, lines, names = tools(Gtk)
+    sort = win.page_of["audiobooks"].tab_stops[-1]
+    win.go_to("audiobooks")
+    check("next time they are still by author", wait(lambda: names() == BY_AUTHOR), names())
+    check("and the choice says so", sort.get_active_text() == "Author", sort.get_active_text())
+    sort.emit("move-active", Gtk.ScrollType.STEP_UP)
+    check("Title brings the old order back", names() == BY_TITLE and "Dune, 2 parts, 4 seconds" in lines(), lines())
+    check("which is remembered too", saved_order() == "title", saved_order())
+
+
+if sys.argv[1:] == ["window"]:
+    # An error in something GTK calls would only be printed.
+    sys.excepthook = lambda kind, e, tb: check("no error in the window", False, f"{kind.__name__}: {e}")
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+    Gtk.main_quit = lambda: None      # there is no main loop to end
+    for Gtk.main in (look, look_again):
+        mc.run_gui()
+
+if failed:
+    print(f"\n{len(failed)} audiobook check(s) FAILED.")
+    sys.exit(1)
+print("\nAll the audiobook checks passed.")

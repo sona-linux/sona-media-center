@@ -39,6 +39,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -238,6 +239,11 @@ Audiobooks:
   Put each book in its own folder inside the Audiobooks folder in your
   home folder (or a book in one file straight in it). Enter carries on
   from where you stopped. Start from the beginning does what it says.
+  Sort your books by, the last thing on the page, lists them by title
+  (as at first) or by author, and is remembered. By author they are in
+  the order of the authors' last names, and each line says who the book
+  is by. The names come from the books' own files. Books whose files
+  don't name anyone are at the end of the list.
 
 Described Movies:
   Films and television with audio description, from Audio Vault
@@ -874,6 +880,9 @@ CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser(
 LIBRARY_CACHE = os.path.join(CACHE_DIR, "library.json")
 AUDIOBOOK_STATE = os.path.join(CONFIG_DIR, "audiobooks.json")
 AUDIOBOOK_DIR = os.path.expanduser("~/Audiobooks")
+# How your books are listed (the Audiobooks page's Sort choice, kept in
+# settings.json as audiobook_sort).
+AUDIOBOOK_SORTS = {"title": "Title", "author": "Author"}
 
 
 def natural(text):
@@ -921,8 +930,8 @@ def number(text):
 
 def file_tags(path):
     """The tags a file really has (artist, album, title, track and disc
-    numbers, length), with nothing guessed: {} when it has none, or can't
-    be read."""
+    numbers, length, and who wrote it if it is a book), with nothing
+    guessed: {} when it has none, or can't be read."""
     info = {}
     try:
         import mutagen
@@ -936,26 +945,35 @@ def file_tags(path):
                 except (KeyError, ValueError):
                     v = None
                 return str(v[0]).strip() if v else ""
-            info = {"artist": first("albumartist") or first("artist"),
-                    "track_artist": first("artist"),
+            artist = first("albumartist") or first("artist")
+            info = {"artist": artist, "track_artist": first("artist"),
                     "album": first("album"), "title": first("title"),
                     "track": number(first("tracknumber")), "disc": number(first("discnumber")),
-                    "length": int(getattr(f.info, "length", 0) or 0)}
+                    "length": int(getattr(f.info, "length", 0) or 0),
+                    # (WMA files have names of their own for it.)
+                    "author": artist or first("WM/AlbumArtist") or first("Author")}
     except Exception:  # noqa: BLE001  (an unreadable file still gets listed)
         info = {}
     return info
 
 
+def folder_artist(path):
+    """A song's artist by its folders: Artist, Album, song."""
+    return os.path.basename(os.path.dirname(os.path.dirname(path)))
+
+
 def read_tags(path):
     """A file's artist, album, title, track and disc numbers and length.
-    Missing tags are filled in from the folder and file names."""
+    Missing tags are filled in from the folder and file names, but not the
+    author ("" then): a folder's name must not be said to have written a
+    book."""
     info = file_tags(path)
     folder = os.path.basename(os.path.dirname(path))
-    parent = os.path.basename(os.path.dirname(os.path.dirname(path)))
     stem = os.path.splitext(os.path.basename(path))[0]
     info.setdefault("length", 0)
+    info.setdefault("author", "")
     info["album"] = info.get("album") or folder or "Unknown album"
-    info["artist"] = info.get("artist") or parent or "Unknown artist"
+    info["artist"] = info.get("artist") or folder_artist(path) or "Unknown artist"
     info["track_artist"] = info.get("track_artist") or info["artist"]
     info["title"] = info.get("title") or re.sub(r"^\d+[\s.\-_]+", "", stem) or stem
     info["track"] = info.get("track") or number(stem)
@@ -963,9 +981,10 @@ def read_tags(path):
     return info
 
 
-def scan_files(paths):
+def scan_files(paths, authors=False):
     """Tags for these files, read again only if a file changed since the
-    last time (kept in ~/.cache/sona-media-center/library.json)."""
+    last time (kept in ~/.cache/sona-media-center/library.json). With
+    authors, what an earlier version kept gets its author too."""
     cache = load_json(LIBRARY_CACHE, {})
     out, fresh = {}, {}
     for p in paths:
@@ -974,7 +993,16 @@ def scan_files(paths):
         except OSError:
             continue
         got = cache.get(p)
-        if not (isinstance(got, list) and len(got) == 2 and got[0] == mtime):
+        known = isinstance(got, list) and len(got) == 2 and got[0] == mtime
+        if known and authors and "author" not in got[1]:
+            # Kept by an earlier version. The artist is the file's own,
+            # unless it is the folder's name: that may only have been
+            # filled in, so such a file is read again.
+            if got[1].get("artist") == folder_artist(p):
+                known = False
+            else:
+                got[1]["author"] = got[1].get("artist") or ""
+        if not known:
             got = fresh[p] = [mtime, read_tags(p)]
         out[p] = got[1]
     # Written only when something was read afresh: with a big Music
@@ -1025,10 +1053,57 @@ def list_audiobooks(top=None):
         if files:
             books.append({"title": title, "path": path, "files": files})
     # One look in the cache for all the books together, not one each.
-    tags = scan_files([f for b in books for f in b["files"]])
+    tags = scan_files([f for b in books for f in b["files"]], authors=True)
     for b in books:
         b["lengths"] = [tags.get(f, {}).get("length", 0) for f in b["files"]]
+        b["author"] = book_author([tags.get(f, {}).get("author", "") for f in b["files"]])
     return books
+
+
+def book_author(names):
+    """Who a book is by, from what each of its files says: the one that
+    most of them name, "various authors" for a collection where nobody has
+    more than half, "" when none of them names anyone. (A CD copied without
+    its names is by "Unknown artist".)"""
+    said = collections.Counter(n for n in names if n and not n.lower().startswith("unknown"))
+    if not said:
+        return ""
+    name, times = said.most_common(1)[0]
+    return name if times * 2 > sum(said.values()) else "various authors"
+
+
+# What belongs to a last name, before it (Ursula K. Le Guin, John le Carré,
+# Daphne du Maurier) and after it (Martin Luther King Jr.). "Various" is one
+# too, so that "Various Artists" are under V.
+NAME_STARTS = {"le", "la", "du", "des", "st", "various"}
+NAME_ENDS = {"jr", "sr", "ii", "iii", "iv", "phd", "md"}
+
+
+def last_name_first(author):
+    """Sorts authors as a library does, by last name, then first name:
+    "Frank Herbert" and "Herbert, Frank" both under H, "Karel Čapek" under
+    C. Of several authors the first one counts."""
+    name = re.split(r"[;/&]|\band\b", author, maxsplit=1, flags=re.I)[0]
+    name = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.combining(c))
+    # A comma follows a last name, or one author of several.
+    name, _, rest = name.partition(",")
+    words = name.split()
+    bare = [w.replace(".", "").lower() for w in words]
+    while len(words) > 1 and bare[len(words) - 1] in NAME_ENDS:
+        words.pop()
+    at = max(0, len(words) - 1)
+    while at and bare[at - 1] in NAME_STARTS:
+        at -= 1
+    return natural(" ".join(words[at:])), natural(" ".join(words[:at]) or rest.strip())
+
+
+def sort_audiobooks(books, order):
+    """The books of list_audiobooks, which come by title, in the order
+    chosen. By author, one author's books stay in the order of their
+    titles, and those that don't say who they are by come last."""
+    if order != "author":
+        return books
+    return sorted(books, key=lambda b: (not b["author"], last_name_first(b["author"])))
 
 
 # ---------- bookmarks, sound outputs, and the keyboard's music keys ----------
@@ -8323,7 +8398,7 @@ def run_gui():
             self.library = None       # the Music folder's songs, once looked at
             self.scanning = None      # set while the Music folder is looked through
             self.lib_trail = []       # where Music Library is: artist, album, search
-            self.books = []
+            self.books = None         # the Audiobooks folder's books, once looked at
             self.cd = None            # the CD's tracks and names, once read
             self.ripping = None       # a list holding True while ripping; set to stop
             self.yt_trail = []        # YouTube lists opened: (title, rows, is a search)
@@ -15365,14 +15440,35 @@ def run_gui():
             self.note(page, "The books in the Audiobooks folder in your home folder: one "
                       "folder for each book, or a single file. Enter carries on from where "
                       "you stopped. Control+N and Control+B move between parts; Alt+Right "
-                      "and Alt+Left skip; Control+Shift+Up and Down change the speed.")
+                      "and Alt+Left skip; Control+Shift+Up and Down change the speed. At "
+                      "the end of the page you can sort your books by title or by author.")
             self.ab_list = self.make_list("Audiobooks", "Looking at the Audiobooks folder.")
             page.pack_start(self.titled("Audiobooks", self.ab_list), True, True, 0)
             btns = self.buttons(page, [("Play from where I stopped", self.book_play),
                                        ("Start from the beginning", lambda: self.book_play(True)),
                                        ("Look for new books", lambda: self.refresh_books(True))])
-            self.add_tab(page, "_Audiobooks", [self.ab_list] + btns, "audiobooks")
+            box = Gtk.Box(spacing=6)
+            lab = Gtk.Label(label="Sort your books by:")
+            self.ab_sort = Gtk.ComboBoxText()
+            for key, name in AUDIOBOOK_SORTS.items():
+                self.ab_sort.append(key, name)
+            self.ab_sort.set_active_id(self.prefs.get("audiobook_sort", "title"))
+            if self.ab_sort.get_active_id() is None:
+                self.ab_sort.set_active_id("title")
+            self.name_combo(self.ab_sort, "Sort your books by")
+            lab.set_mnemonic_widget(self.ab_sort)
+            box.pack_start(lab, False, False, 6)
+            box.pack_start(self.ab_sort, False, False, 0)
+            page.pack_start(box, False, False, 0)
+            self.ab_sort.connect("changed", lambda c: self.books_sort_changed())
+            self.add_tab(page, "_Audiobooks", [self.ab_list] + btns + [self.ab_sort], "audiobooks")
             page.on_show = lambda: self.refresh_books(False)
+
+        def books_sort_changed(self):
+            self.keep_pref("audiobook_sort", self.ab_sort.get_active_id())
+            # (Books that are still being looked for come in the new order.)
+            if self.books is not None:
+                self.show_books()
 
         def refresh_books(self, speak=False):
             if speak and not os.path.isdir(AUDIOBOOK_DIR):
@@ -15393,33 +15489,40 @@ def run_gui():
 
             def done(books):
                 self.books = books
-                state = load_json(AUDIOBOOK_STATE, {})
-                items = []
-                for b in books:
-                    st = state.get(b["path"], {})
-                    total = sum(b["lengths"])
-                    bits = [f"{len(b['files'])} parts" if len(b["files"]) > 1 else "",
-                            total and how_long(total)]
-                    if st.get("finished"):
-                        bits.append("finished")
-                    elif st.get("file") or st.get("pos"):
-                        done_secs = sum(b["lengths"][:st.get("file", 0)]) + st.get("pos", 0)
-                        bits.append(f"stopped {how_long(done_secs)} in")
-                    items.append({"name": b["title"], "about": ", ".join(x for x in bits if x),
-                                  "book": b})
                 row = self.ab_list.get_selected_row()
-                keep = row.get_index() if row else 0
-                self.fill(self.ab_list, items, "No audiobooks yet. Put each book in its own "
-                          "folder inside the Audiobooks folder in your home folder, then press "
-                          "Look for new books.")
-                if 0 < keep < len(items):
-                    self.ab_list.select_row(self.ab_list.get_row_at_index(keep))
+                self.show_books(row.get_index() if row else 0)
                 if speak:
-                    self.say(f"{len(items)} audiobook{'s' * (len(items) != 1)}.")
+                    self.say(f"{len(books)} audiobook{'s' * (len(books) != 1)}.")
                 return False
 
             threading.Thread(target=work, daemon=True).start()
             return False
+
+        def show_books(self, keep=0):
+            """The books in the order chosen, with line keep selected. Who
+            a book is by is said only when that is what they are sorted by."""
+            order = self.prefs.get("audiobook_sort")
+            state = load_json(AUDIOBOOK_STATE, {})
+            items = []
+            for b in sort_audiobooks(self.books, order):
+                st = state.get(b["path"], {})
+                total = sum(b["lengths"])
+                bits = [f"{len(b['files'])} parts" if len(b["files"]) > 1 else "",
+                        total and how_long(total)]
+                if order == "author":
+                    bits.insert(0, f"by {b['author']}" if b["author"] else "author unknown")
+                if st.get("finished"):
+                    bits.append("finished")
+                elif st.get("file") or st.get("pos"):
+                    done_secs = sum(b["lengths"][:st.get("file", 0)]) + st.get("pos", 0)
+                    bits.append(f"stopped {how_long(done_secs)} in")
+                items.append({"name": b["title"], "about": ", ".join(x for x in bits if x),
+                              "book": b})
+            self.fill(self.ab_list, items, "No audiobooks yet. Put each book in its own "
+                      "folder inside the Audiobooks folder in your home folder, then press "
+                      "Look for new books.")
+            if 0 < keep < len(items):
+                self.ab_list.select_row(self.ab_list.get_row_at_index(keep))
 
         def book_play(self, from_start=False):
             item = self.selected_on(self.ab_list)

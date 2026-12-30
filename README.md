@@ -40,7 +40,10 @@ Pandora, YouTube, Google or Apple.
   (Music Library, Play a File, Show Queue) fade into each other, as on
   the radio. Books, podcasts, films, CDs and the radio never overlap.
 - Audiobooks: one folder for each book in your Audiobooks folder. Each
-  book carries on from where you stopped.
+  book carries on from where you stopped. "Sort your books by", at the end
+  of the page, lists them by title or by author, and is remembered. By
+  author means by last name, and each line then says who the book is by.
+  The names come from the files' own tags; books without one are last.
 - LibriVox (Alt+X): free audiobooks. Search a title or author; Enter
   downloads the book into Audiobooks.
 - World Radio (Alt+W): stations from radio-browser.info, by name, country
