@@ -146,6 +146,11 @@ Pandora, YouTube, Google or Apple.
   that is the bot owner's decision. It
   needs BearWare's TeamTalk SDK (a 30-day trial unless a licence is
   entered), which each computer fetches from bearware.dk.
+- Sona Chat Bot: a music bot for Sona Chat (Mumble). It joins the main
+  channel and plays your files, YouTube and radio stations there, in
+  stereo, from this computer. People in the channel can choose too, by
+  writing (h for help); they only reach YouTube, the stations in your list
+  and, if you allow it, your Music folder. `chat-bot/` has the program.
 - Convert Music: change your own music files (FLAC, MP3, M4A, WAV and so
   on) to MP3, M4A (AAC), FLAC, Opus, Ogg Vorbis or WAV, at the quality you
   choose, next to each file or in the Converted folder in your Music
@@ -204,7 +209,7 @@ The window has a list of categories on the left and a page for each.
   Movies, Alt+J Films and Videos, Alt+U Continue Listening, Alt+X
   LibriVox, Alt+W World Radio, Alt+R Internet Archive, Alt+G Recordings,
   Alt+Q Spotify, Alt+Z SiriusXM, Alt+K Bandcamp, Alt+C CD, Alt+L Log.
-  Apple Music, Convert Music and TeamTalk Bot have no Alt key (every
+  Apple Music, Convert Music and the two bots have no Alt key (every
   letter is taken): choose them in the list of categories.
 - Show Queue (in the list of categories; no Alt key): Enter plays from
   the selected song, Delete removes it, Alt+Up and Alt+Down move it,

@@ -96,7 +96,7 @@ Alt and a category's underlined letter goes straight to it:
   Alt+Z SiriusXM, Alt+K Bandcamp.
   (Spotify is Alt+Q, SiriusXM Alt+Z and Bandcamp Alt+K because every
   letter of their names is taken.)
-  Show Queue, Apple Music, Convert Music and TeamTalk Bot have no Alt
+  Show Queue, Apple Music, Convert Music and the two bots have no Alt
   key, as every letter is taken: choose them in the list of categories,
   or with Control+Page Down. (The Show Queue menu can be reached with F10
   and the Right arrow; it has Go to the Show Queue.)
@@ -412,6 +412,21 @@ Apple Music:
   at once, with no silent gap (see Crossfade). Copy link, or Control+C
   in the list, copies the Apple Music address; Control+Shift+C copies
   the song playing. Nothing from Apple Music is downloaded or saved.
+
+Sona Chat Bot:
+  A music bot for Sona Chat (Mumble). Press Start the bot: it joins the
+  main channel of sonalinux.com as Sona Music and plays there, from this
+  computer, for everybody in the channel. You hear it in Sona Chat.
+  Play from YouTube takes words or a link; Play files, Play a folder and
+  Play a radio station do what they say, and so does Play in Sona Chat on
+  the YouTube page. What comes while something plays waits in the list.
+  People in the channel can write: p and words (YouTube), n next, b
+  back, p alone to pause, s stop, v and a number for the volume, c what
+  is playing, q what is waiting, r radio stations, h help. In Bot
+  settings you can stop them from choosing, or let them play files from
+  your Music folder too (f and words); they never see other files. While
+  nobody is in the channel, the bot waits. It leaves when you press Stop
+  the bot or close Sona Media Center.
 
 TeamTalk Bot:
   A TeamTalk bot (made from StreamerBot) that plays YouTube, YouTube
@@ -8057,6 +8072,90 @@ def convert_file(path, target, fmt, quality, should_stop=lambda: False):
                 pass
 
 
+# ---------- Sona Chat Bot: music for a Mumble channel ----------
+#
+# A program of its own (chat-bot/sona-chat-bot) joins the channel and plays
+# there: files from this computer, YouTube and radio stations. It is started
+# from the Sona Chat Bot page and talks over its input and output, one line of
+# JSON for each thing; the top of the program says which. It ends with Sona
+# Media Center.
+
+CHATBOT_CONFIG = os.path.join(CONFIG_DIR, "chat-bot.json")      # the password is in it: only yours
+CHATBOT_FIELDS = [("host", "_Server:", "sonalinux.com"),
+                  ("channel", "_Channel, empty for the main one:", ""),
+                  ("name", "The bot's _name:", "Sona Music"),
+                  ("password", "Server _password, if it has one:", "")]
+
+
+def chatbot_settings():
+    data = load_json(CHATBOT_CONFIG, {})
+    out = {key: str(data.get(key) or default) for key, _label, default in CHATBOT_FIELDS}
+    out["folders"] = [f for f in data.get("folders") or [] if isinstance(f, str)]
+    out["stations"] = [s for s in data.get("stations") or [] if isinstance(s, dict)
+                       and s.get("title") and str(s.get("source")).startswith(("http://", "https://"))]
+    out["others"] = data.get("others") is not False
+    volume = data.get("volume")
+    out["volume"] = volume if isinstance(volume, int) and 0 <= volume <= 100 else 60
+    return out
+
+
+def chatbot_save(settings):
+    av_private(CHATBOT_CONFIG + ".new")
+    with open(CHATBOT_CONFIG + ".new", "w") as f:
+        json.dump(settings, f, indent=1)
+        f.write("\n")
+    os.replace(CHATBOT_CONFIG + ".new", CHATBOT_CONFIG)
+
+
+class ChatBot:
+    """The bot while it runs. on_event(bot, message) is called in the
+    window's own loop for everything it says, and with {"event": "ended"}."""
+
+    def __init__(self, glib, on_event, settings):
+        program = os.environ.get("SONA_CHAT_BOT") or shutil.which("sona-chat-bot")
+        if not program:
+            raise OSError("Sona Chat's bot isn't installed.")
+        self.state = {}
+        self.proc = subprocess.Popen([program], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     text=True, bufsize=1, start_new_session=True,
+                                     preexec_fn=lambda parent=os.getpid(): die_with_us(parent))
+        host, _, port = settings["host"].strip().rpartition(":")
+        first = dict(settings, host=host or port, name=settings["name"].strip() or "Sona Music",
+                     channel=settings["channel"].strip())
+        if host and port.isdigit():
+            first["port"] = int(port)
+        self.ask(**first)
+
+        def listen():
+            for line in self.proc.stdout:
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                glib.idle_add(on_event, self, message)
+            self.proc.wait()
+            glib.idle_add(on_event, self, {"event": "ended"})
+        threading.Thread(target=listen, daemon=True).start()
+
+    def ask(self, **message):
+        try:
+            self.proc.stdin.write(json.dumps(message) + "\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            pass            # It has ended, and that is told by listen().
+
+    def stop(self, now=False):
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        if now:
+            try:
+                self.proc.wait(2)
+            except subprocess.TimeoutExpired:
+                end_now(self.proc)
+
+
 # ---------- TeamTalk Bot: StreamerBot, in Sona ----------
 #
 # The TeamTalk Bot page runs Sona's TeamTalk bot (the sona-teamtalk-bot
@@ -8639,6 +8738,7 @@ def run_gui():
             self.build_episodes()
             self.build_podsearch()
             self.build_youtube()
+            self.build_chatbot()
             self.build_ttbot()
             self.build_library()
             self.build_show()
@@ -10143,7 +10243,8 @@ def run_gui():
                     "bandcamp": getattr(self, "bc_list", None),
                     "applemusic": getattr(self, "am_list", None),
                     "convert": getattr(self, "cv_list", None),
-                    "ttbot": getattr(self, "tb_list", None)}.get(self.current_id())
+                    "ttbot": getattr(self, "tb_list", None),
+                    "chatbot": getattr(self, "cb_list", None)}.get(self.current_id())
 
         def selected_item(self):
             lb = self.page_list()
@@ -11184,6 +11285,7 @@ def run_gui():
             btns += self.buttons(page, [("Bring in my channels from a web browser...",
                                          self.youtube_from_browser),
                                         ("Bring them in from a file...", self.youtube_from_file)])
+            btns += self.buttons(page, [("Play in Sona Chat", self.chatbot_youtube)])
             self.add_tab(page, "_YouTube", [self.yt_where, self.yt_find, self.yt_list,
                                             self.yt_format] + btns, "youtube")
             page.search_widget = self.yt_find
@@ -14669,6 +14771,245 @@ def run_gui():
                 return
             self.free_get("archive", item)
 
+        # ----- Sona Chat Bot -----
+        def build_chatbot(self):
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            scroller = self.scrolled(page)
+            page.set_focus_vadjustment(scroller.get_vadjustment())
+            outer.pack_start(scroller, True, True, 0)
+            self.chatbot = None
+            self.note(page, "A music bot for Sona Chat. It joins the channel and plays your files, "
+                      "YouTube and radio stations there, from this computer. You hear it in Sona "
+                      "Chat, like everybody else. It waits while nobody is in the channel. People "
+                      "there can write p and some words for YouTube, or h for the help.")
+            settings = chatbot_settings()
+            run = self.buttons(page, [("Start the bot", self.chatbot_start),
+                                      ("Stop the bot", self.chatbot_stop)])
+            self.cb_state = Gtk.Label(xalign=0, label="The bot isn't running.")
+            self.cb_state.set_line_wrap(True)
+            page.pack_start(self.cb_state, False, False, 2)
+            self.cb_find = self.search_box(page, "Play from YouTube, words or a link:",
+                                           "Play from YouTube, words or a link", self.chatbot_find)
+            play = self.buttons(page, [("Play files...", self.chatbot_files),
+                                       ("Play a folder...", self.chatbot_folder),
+                                       ("Play a radio station...", self.chatbot_radio)])
+            self.cb_list = self.make_list("Playing and waiting in the channel",
+                                          "Nothing is playing in the channel.")
+            waiting = self.titled("Playing and waiting in the channel", self.cb_list)
+            waiting.set_size_request(-1, 180)
+            page.pack_start(waiting, True, True, 0)
+            control = self.buttons(page, [("Pause or go on", lambda: self.chatbot_ask(do="pause")),
+                                          ("Next", lambda: self.chatbot_ask(do="next")),
+                                          ("Previous", lambda: self.chatbot_ask(do="back")),
+                                          ("Stop playing", lambda: self.chatbot_ask(do="stop")),
+                                          ("Quieter", lambda: self.chatbot_volume(-10)),
+                                          ("Louder", lambda: self.chatbot_volume(10))])
+            expander = Gtk.Expander.new_with_mnemonic("Bot settin_gs")
+            grid = Gtk.Grid(column_spacing=8, row_spacing=4)
+            grid.set_margin_start(6)
+            self.cb_entries = {}
+            for row, (key, label, _default) in enumerate(CHATBOT_FIELDS):
+                lab = Gtk.Label.new_with_mnemonic(label)
+                lab.set_xalign(0)
+                entry = Gtk.Entry(hexpand=True, text=settings[key], visibility=key != "password")
+                lab.set_mnemonic_widget(entry)
+                entry.get_accessible().set_name(nm(label).rstrip(":"))
+                grid.attach(lab, 0, row, 1, 1)
+                grid.attach(entry, 1, row, 1, 1)
+                self.cb_entries[key] = entry
+            self.cb_others = Gtk.CheckButton(label="People in the channel may choose what plays",
+                                             active=settings["others"])
+            grid.attach(self.cb_others, 0, len(CHATBOT_FIELDS), 2, 1)
+            self.cb_music = Gtk.CheckButton(label="They may also play files from my Music folder",
+                                            active=bool(settings["folders"]))
+            grid.attach(self.cb_music, 0, len(CHATBOT_FIELDS) + 1, 2, 1)
+            expander.add(grid)
+            page.pack_start(expander, False, False, 0)
+            self.add_tab(outer, "Sona Chat Bot",
+                         run + [self.cb_find] + play + [self.cb_list] + control + [expander]
+                         + list(self.cb_entries.values()) + [self.cb_others, self.cb_music], "chatbot")
+            outer.search_widget = self.cb_find
+
+        def chatbot_start(self):
+            if self.chatbot is not None:
+                self.say("The bot is running already.")
+                return
+            settings = chatbot_settings()
+            settings.update({key: entry.get_text() for key, entry in self.cb_entries.items()})
+            settings["others"] = self.cb_others.get_active()
+            settings["folders"] = [user_dir("MUSIC", "~/Music")] if self.cb_music.get_active() else []
+            if not settings["host"].strip():
+                self.say("Type the address of the chat server first, in Bot settings.")
+                return
+            try:
+                chatbot_save(settings)
+                self.chatbot = ChatBot(GLib, self.on_chatbot, settings)
+            except OSError as e:
+                self.say(f"The bot couldn't start: {e}")
+                return
+            self.cb_state.set_text("The bot is starting.")
+            self.say("Starting the bot.")
+
+        def chatbot_stop(self):
+            if self.chatbot is None:
+                self.say("The bot isn't running.")
+                return
+            self.chatbot.stopping = True
+            self.chatbot.stop()
+
+        def on_chatbot(self, bot, m):
+            if bot is not self.chatbot:
+                return False
+            if m["event"] == "note":
+                self.say(m["text"])
+            elif m["event"] == "over":
+                bot.why = m["text"]
+            elif m["event"] == "ended":
+                self.chatbot = None
+                self.cb_state.set_text("The bot isn't running.")
+                self.fill(self.cb_list, [])
+                why = getattr(bot, "why", "")
+                self.say("The bot has left the channel." if getattr(bot, "stopping", False) else
+                         why or "The bot stopped by itself.")
+            elif m["event"] == "state":
+                was, bot.state = bot.state, m
+                self.cb_state.set_text(
+                    "The bot has no connection." if not m["connected"] else
+                    f"The bot is in the channel. Volume {m['volume']}."
+                    + (" It waits, because nobody is there." if m["alone"] and m["playing"] else ""))
+                if (was.get("playing"), was.get("waiting"), was.get("paused")) != (
+                        m["playing"], m["waiting"], m["paused"]):
+                    lines = ([{"name": ("Paused: " if m["paused"] else "Playing: ") + m["playing"]}]
+                             if m["playing"] else []) + [{"name": w} for w in m["waiting"]]
+                    if m["more"]:
+                        lines.append({"name": f"and {m['more']} more"})
+                    self.fill(self.cb_list, lines)
+                if was and was["volume"] != m["volume"]:
+                    self.say(f"Volume {m['volume']}.")
+                    chatbot_save(dict(chatbot_settings(), volume=m["volume"]))
+                if m["alone"] and m["playing"] and not (was.get("alone") and was.get("playing")):
+                    self.say("Nobody is in the channel. The bot plays when somebody comes.")
+            return False
+
+        def chatbot_ask(self, **message):
+            if self.chatbot is None:
+                self.say("Start the bot first, on the Sona Chat Bot page.")
+                return False
+            self.chatbot.ask(**message)
+            return True
+
+        def chatbot_play(self, items):
+            return self.chatbot_ask(do="play", items=items)
+
+        def chatbot_volume(self, by):
+            if self.chatbot_ask():
+                now = self.chatbot.state.get("volume", 60)
+                self.chatbot.ask(do="volume", to=min(max(now + by, 0), 100))
+
+        def chatbot_find(self):
+            words = self.cb_find.get_text().strip()
+            if not words:
+                self.say("Type something to search for first.")
+            elif self.chatbot_ask(do="search", words=words):
+                self.cb_find.set_text("")
+                self.say(f"Looking for {words}.")
+
+        def chatbot_youtube(self):
+            """The button on the YouTube page: the selected video goes into the channel."""
+            item = self.selected_on(self.yt_list)
+            if item is None or item.get("folder") or item.get("opens"):
+                self.say("Select a video first.")
+            elif self.chatbot_play([{"kind": "youtube", "source": item["url"], "title": item["name"]}]) \
+                    and not self.chatbot.state.get("playing"):
+                self.say(f"Playing {item['name']} in Sona Chat.")
+
+        def chatbot_choose(self, title, folder):
+            d = Gtk.FileChooserDialog(title=title, transient_for=self, select_multiple=not folder,
+                                      action=Gtk.FileChooserAction.SELECT_FOLDER if folder
+                                      else Gtk.FileChooserAction.OPEN)
+            d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Play in the channel", Gtk.ResponseType.OK)
+            if not folder:
+                for name, ends in (("Music and sounds", AUDIO_TYPES), ("All files", None)):
+                    some = Gtk.FileFilter()
+                    some.set_name(name)
+                    for end in ends or ("",):
+                        some.add_pattern(f"*{end}")
+                        some.add_pattern(f"*{end.upper()}")
+                    d.add_filter(some)
+            d.set_current_folder(getattr(self, "cb_folder", None) or user_dir("MUSIC", "~/Music"))
+            got = d.get_filenames() if d.run() == Gtk.ResponseType.OK else []
+            self.cb_folder = d.get_current_folder()
+            d.destroy()
+            return got
+
+        def chatbot_paths(self, paths):
+            self.chatbot_play([{"kind": "file", "source": p,
+                                "title": os.path.splitext(os.path.basename(p))[0]} for p in paths])
+
+        def chatbot_files(self):
+            if self.chatbot_ask():
+                paths = self.chatbot_choose("Play files in the channel", False)
+                if paths:
+                    self.chatbot_paths(paths)
+
+        def chatbot_folder(self):
+            if not self.chatbot_ask():
+                return
+            for top in self.chatbot_choose("Play a folder in the channel", True):
+                paths = []
+                for folder, inside, names in os.walk(top):
+                    inside[:] = sorted((d for d in inside if not d.startswith(".")), key=str.casefold)
+                    paths += [os.path.join(folder, n) for n in sorted(names, key=str.casefold)
+                              if os.path.splitext(n)[1].lower() in AUDIO_TYPES and not n.startswith(".")]
+                if paths:
+                    self.chatbot_paths(paths[:500])
+                else:
+                    self.say("There is no music in that folder.")
+
+        def chatbot_radio(self):
+            """A station from the list, or a new address for it."""
+            if not self.chatbot_ask():
+                return
+            settings = chatbot_settings()
+            d = Gtk.Dialog(title="Play a radio station in the channel", transient_for=self, modal=True)
+            d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Play in the channel", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.OK)
+            grid = Gtk.Grid(row_spacing=8, column_spacing=8, border_width=12)
+            which = Gtk.ComboBoxText()
+            for n, s in enumerate(settings["stations"]):
+                which.append(str(n), s["title"])
+            which.append("new", "Another one, with the address below")
+            which.set_active(0)
+            self.name_combo(which, "Station")
+            address, name = Gtk.Entry(activates_default=True, hexpand=True), Gtk.Entry(activates_default=True)
+            for row, (label, w) in enumerate((("S_tation:", which), ("_Address of another one:", address),
+                                              ("Its _name:", name))):
+                lab = Gtk.Label(label=label, use_underline=True, xalign=0, mnemonic_widget=w)
+                if w is not which:
+                    w.get_accessible().set_name(nm(label).rstrip(":"))
+                grid.attach(lab, 0, row, 1, 1)
+                grid.attach(w, 1, row, 1, 1)
+            address.connect("changed", lambda w: w.get_text() and which.set_active_id("new"))
+            d.get_content_area().add(grid)
+            d.show_all()
+            which.grab_focus()
+            ok, chosen = d.run() == Gtk.ResponseType.OK, which.get_active_id()
+            new = {"source": address.get_text().strip(), "title": name.get_text().strip()}
+            d.destroy()
+            if not ok:
+                return
+            if chosen != "new":
+                station = settings["stations"][int(chosen)]
+            elif new["source"].startswith(("http://", "https://")):
+                station = dict(new, title=new["title"] or urllib.parse.urlsplit(new["source"]).hostname or "Radio")
+                settings["stations"] = [s for s in settings["stations"] if s["title"] != station["title"]] + [station]
+                chatbot_save(settings)
+            else:
+                self.say("Type the address of the station, starting with https or http.")
+                return
+            self.chatbot_play([dict(station, kind="radio")])
+
         # ----- TeamTalk Bot: StreamerBot, in Sona -----
         def build_ttbot(self):
             # A long page: it scrolls, following the focus, so it fits a
@@ -16969,6 +17310,9 @@ def run_gui():
                 self.fade = None
             for player in {self.player, self.pandora, self.spotify, self.apple} - {None}:
                 player.stop(now=True)
+            if self.chatbot is not None:
+                self.chatbot.stop(now=True)
+                self.chatbot = None
             if self.ttbot is not None:
                 self.ttbot.stop(now=True)
                 self.ttbot = None
