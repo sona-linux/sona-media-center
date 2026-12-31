@@ -121,7 +121,7 @@ Pandora, YouTube, Google or Apple.
   cookie only) from the browser.
 - Apple Music: search Apple Music's catalogue for songs, albums and
   artists. Enter plays a song, and the songs after it follow, in Apple's
-  own web player, in a Firefox window of Sona Media Center's own; the
+  own web player, in a Google Chrome window of Sona Media Center's own; the
   Now Playing keys (pause, next, previous, skip, volume, what's playing)
   work as for everything else. Sign in to Apple Music once, with your own
   subscription, to hear whole songs; without it Apple plays 30 seconds.
@@ -326,13 +326,16 @@ by profullstack (MIT); no code of theirs is copied.
 Apple Music is searched with Apple's public search (the iTunes Search
 API, itunes.apple.com/search and /lookup), in the store of the country
 in LANG. Previews play with mpv. Whole songs are copy protected, so they
-play in Apple's own web player (music.apple.com), in Firefox, which
-plays protected media with Widevine. Sona Media Center starts Firefox
-with a profile of its own (`~/.config/sona-media-center/apple-music-firefox`,
+play in Apple's own web player (music.apple.com), in Google Chrome, which
+plays protected media with Widevine. Sona Media Center starts Chrome
+with a profile of its own (`~/.config/sona-media-center/apple-music-chrome`,
 readable only by you, where your Apple Music sign in is kept) and its
-remote control (WebDriver BiDi) on 127.0.0.1, and asks the page's
-MusicKit player to play, pause, skip and so on, and what is playing. The
-window closes when Sona Media Center does. Firefox must be installed. Convert Music uses ffprobe to look at a
+remote control (the DevTools protocol) over a pipe, so no port is opened
+and no other program can use it, and asks the page's MusicKit player to
+play, pause, skip and so on, and what is playing. The window closes when
+Sona Media Center does. Google Chrome must be installed.
+`tests/apple-music-test.py` tries it with a real Chrome and a stand-in for
+Apple's page. Convert Music uses ffprobe to look at a
 file and ffmpeg to convert it, writing a hidden part file that is only
 renamed once it is whole.
 

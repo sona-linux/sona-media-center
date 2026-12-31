@@ -400,7 +400,7 @@ Apple Music:
   Search Apple Music for songs, albums or artists (choose which in
   Search for). Enter on a song plays it, and the songs after it follow;
   Enter on an album or an artist opens it; Backspace goes back. Songs
-  play in Apple's own web player, in a Firefox window of Sona Media
+  play in Apple's own web player, in a Google Chrome window of Sona Media
   Center's own, which opens the first time; Control+P, Control+N,
   Control+B, Alt+Right and Left, Control+Up and Down and Control+I work
   as for everything else. Press Sign in to Apple Music once, and sign in
@@ -4142,8 +4142,10 @@ class Vlc:
 # SONA_RADIOBROWSER_URL and SONA_ARCHIVE_URL.)
 
 import errno
+import fcntl
 import http.client
 import random
+import select
 import zipfile
 
 LIBRIVOX = "https://librivox.org"
@@ -7637,36 +7639,43 @@ def apple_artist(ident):
 #
 # Full songs from Apple Music are copy protected, so they can't be played
 # by mpv. Apple's web player (music.apple.com) plays them, in a web browser
-# that can play protected media: Firefox, with Widevine. Sona Media Center
-# opens music.apple.com in a Firefox window of its own (its own profile,
-# in APPLE_PROFILE, so your everyday Firefox isn't touched), where you sign
-# in to Apple Music once. It then tells Apple's player, through Firefox's
-# remote control (WebDriver BiDi, on 127.0.0.1 only), which songs to play,
+# that can play protected media: Google Chrome, which has Widevine built in.
+# Sona Media Center opens music.apple.com in a Chrome window of its own (its
+# own profile, in APPLE_PROFILE, so your everyday Chrome isn't touched),
+# where you sign in to Apple Music once. It then tells Apple's player,
+# through Chrome's remote control (the DevTools protocol, over a pipe only
+# Sona Media Center holds: no port is opened), which songs to play,
 # and to pause, skip, seek and change the volume, and asks it what is
 # playing. Nothing is downloaded or saved. Without a sign in, Apple's
 # player plays only the previews.
 
-APPLE_PROFILE = os.path.join(CONFIG_DIR, "apple-music-firefox")
+APPLE_PROFILE = os.path.join(CONFIG_DIR, "apple-music-chrome")
 APPLE_START = (os.environ.get("SONA_APPLE_WEB_URL") or "https://music.apple.com").rstrip("/")
-# Firefox's settings in that profile: protected media (Widevine) on,
-# playing without a click allowed, and the keyboard's music keys left to
-# Sona Media Center; no first-run pages.
-APPLE_FIREFOX_PREFS = {
-    "media.eme.enabled": True,
-    "media.gmp-widevinecdm.enabled": True,
-    "media.gmp-widevinecdm.visible": True,
-    "media.autoplay.default": 0,
-    "media.hardwaremediakeys.enabled": False,
-    "browser.shell.checkDefaultBrowser": False,
-    "browser.aboutwelcome.enabled": False,
-    "browser.startup.homepage_override.mstone": "ignore",
-    "datareporting.policy.dataSubmissionPolicyBypassNotification": True,
-    "browser.tabs.warnOnClose": False,
-    "browser.sessionstore.resume_from_crash": False,
-    # Apple's sign-in window is opened by the page when asked from here,
-    # not by a click, which Firefox would otherwise block.
-    "dom.disable_open_during_load": False,
-}
+APPLE_BROWSERS = ("google-chrome-stable", "google-chrome")
+# How Chrome is started for it: seen by the screen reader from the start,
+# playing without a click allowed, the keyboard's music keys left to Sona
+# Media Center, Apple's sign-in window not blocked, the page not slowed
+# down while its window is hidden, no first-run pages, and no waiting for
+# the keyring (the sign in is kept in the profile, readable only by you).
+APPLE_CHROME_ARGS = (
+    "--force-renderer-accessibility",
+    "--autoplay-policy=no-user-gesture-required",
+    "--disable-features=HardwareMediaKeyHandling",
+    "--disable-popup-blocking",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--hide-crash-restore-bubble",
+    "--password-store=basic",
+)
+# Chrome reads its remote control from file 3 and answers on file 4. This
+# small go-between puts the two pipes there, then becomes Chrome.
+APPLE_PIPES = ("import os, sys\n"
+               "r, w = int(sys.argv[1]), int(sys.argv[2])\n"
+               "os.dup2(r, 3); os.dup2(w, 4); os.close(r); os.close(w)\n"
+               "os.execv(sys.argv[3], sys.argv[3:])\n")
 # What Apple's player says it is doing (MusicKit's PlaybackStates).
 APPLE_PLAYING, APPLE_PAUSED, APPLE_STOPPED, APPLE_ENDED, APPLE_COMPLETED = 2, 3, 4, 5, 10
 APPLE_STATUS_JS = """(() => {
@@ -7772,9 +7781,9 @@ def apple_queue_js(ids, where):
             f" await m.{how}({{songs: {json.dumps(ids)}}}); return 'ok'; }})()")
 
 
-def apple_prefs_text():
-    return "".join(f"user_pref({json.dumps(k)}, {json.dumps(v)});\n"
-                   for k, v in APPLE_FIREFOX_PREFS.items())
+def apple_browser():
+    """Google Chrome, if it is installed."""
+    return next(filter(None, map(shutil.which, APPLE_BROWSERS)), None)
 
 
 def apple_play_js(ids, index):
@@ -7800,14 +7809,14 @@ class AppleWebError(Exception):
 
 
 class AppleWeb:
-    """music.apple.com in Firefox, driven through WebDriver BiDi.
+    """music.apple.com in Google Chrome, driven through its DevTools pipe.
 
     on_event(self, kind, data) is called in the window's own loop with
     ("ready", signed in) once Apple's player is there, ("signed_in", bool)
     when that changes, ("song", row) when a new song starts, ("paused",
     bool), ("finished", None) at the end of the songs asked for,
     ("failed", words) when they didn't start, ("message", words) and
-    ("ended", words or None) when Firefox is gone.
+    ("ended", words or None) when Chrome is gone.
 
     position and duration are in seconds, and paused is kept, as the
     window's other players keep them."""
@@ -7829,97 +7838,142 @@ class AppleWeb:
         self.song = None          # the song playing, as last said
         self.index = 0
         self.count = 0
-        self.ws = None
-        self.context = None
+        self.session = None       # Chrome's name for our hold on Apple's page
+        self.target = None        # ... and for the page itself
         self.ids = 0
-        program = program or shutil.which("firefox")
+        self.unread = b""
+        program = program or apple_browser()
         if not program:
-            raise AppleWebError("Firefox isn't installed, and Apple Music plays in Firefox.")
+            raise AppleWebError("Google Chrome isn't installed, and Apple Music plays in "
+                                "Google Chrome. Install it in Sona Manager.")
         os.makedirs(APPLE_PROFILE, mode=0o700, exist_ok=True)
         os.chmod(APPLE_PROFILE, 0o700)
-        with open(os.path.join(APPLE_PROFILE, "user.js"), "w") as f:
-            f.write(apple_prefs_text())
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
-        parent = os.getpid()
-        self.proc = subprocess.Popen(
-            [program, "--no-remote", "--new-instance", "--profile", APPLE_PROFILE,
-             "--remote-debugging-port", str(self.port), "--new-window",
-             f"{APPLE_START}/{apple_country()}/home"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True, preexec_fn=lambda: die_with_us(parent))
+        ours, theirs = [], []
+        try:
+            for mine in (1, 0):   # what Chrome reads, then what it writes
+                pair = os.pipe()
+                ours.append(pair[mine])
+                # Numbers above 9, so files 3 and 4 are free in Chrome.
+                theirs.append(fcntl.fcntl(pair[1 - mine], fcntl.F_DUPFD_CLOEXEC, 10))
+                os.close(pair[1 - mine])
+            self.to_chrome, self.from_chrome = ours
+            os.set_blocking(self.to_chrome, False)
+            parent = os.getpid()
+            self.proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", APPLE_PIPES, *map(str, theirs), program,
+                 *APPLE_CHROME_ARGS, f"--user-data-dir={APPLE_PROFILE}",
+                 "--remote-debugging-pipe", "--new-window",
+                 f"{APPLE_START}/{apple_country()}/home"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                pass_fds=theirs, start_new_session=True,
+                preexec_fn=lambda: die_with_us(parent))
+        except OSError:
+            for fd in ours:
+                os.close(fd)
+            raise
+        finally:
+            for fd in theirs:
+                os.close(fd)
         glib.child_watch_add(glib.PRIORITY_DEFAULT, self.proc.pid, self.exited)
         self.jobs = queue.Queue()
         threading.Thread(target=self.worker, daemon=True).start()
 
-    # --- talking to Firefox (the worker thread only) ---
+    # --- talking to Chrome (the worker thread only) ---
     def post(self, kind, data=None):
         self.glib.idle_add(lambda: self.on_event(self, kind, data) and False)
 
-    def call(self, method, params, timeout=30):
+    def call(self, method, params, timeout=30, session=None):
+        """Ask Chrome for something, and wait for its answer. Messages are
+        JSON, each ended by a zero byte."""
         self.ids += 1
         ident = self.ids
-        self.ws.send(json.dumps({"id": ident, "method": method, "params": params}))
+        msg = {"id": ident, "method": method, "params": params}
+        if session:
+            msg["sessionId"] = session
         end = time.monotonic() + timeout
+        data = json.dumps(msg).encode() + b"\0"
+        while data:
+            self.wait_pipe(self.to_chrome, select.POLLOUT, end)
+            try:
+                data = data[os.write(self.to_chrome, data):]
+            except BlockingIOError:
+                pass
+            except OSError as e:
+                raise AppleWebError("The Apple Music window is closed.") from e
         while True:
-            left = end - time.monotonic()
-            if left <= 0:
-                raise AppleWebError("Firefox didn't answer.")
-            msg = json.loads(self.ws.recv(timeout=left))
-            if msg.get("id") == ident:
-                if msg.get("type") == "error":
-                    raise AppleWebError(msg.get("message") or msg.get("error") or "error")
-                return msg.get("result") or {}
+            raw, zero, rest = self.unread.partition(b"\0")
+            if not zero:
+                self.wait_pipe(self.from_chrome, select.POLLIN, end)
+                more = os.read(self.from_chrome, 1 << 16)
+                if not more:
+                    raise AppleWebError("The Apple Music window is closed.")
+                self.unread += more
+                continue
+            self.unread = rest
+            answer = json.loads(raw)
+            if answer.get("id") == ident:
+                if "error" in answer:
+                    raise AppleWebError(answer["error"].get("message") or "error")
+                return answer.get("result") or {}
+
+    def wait_pipe(self, fd, what, end):
+        poll = select.poll()
+        poll.register(fd, what)
+        if not poll.poll(max(0, end - time.monotonic()) * 1000):
+            raise AppleWebError("Google Chrome didn't answer.")
 
     def run_js(self, expr, timeout=30):
         """What expr gives in Apple's page (a string, a number or a
         boolean), awaited if it is a promise."""
+        params = {"expression": expr, "awaitPromise": True, "returnByValue": True,
+                  "userGesture": True}
         try:
-            res = self.call("script.evaluate", {"expression": expr, "awaitPromise": True,
-                                                "target": {"context": self.context}}, timeout)
+            res = self.call("Runtime.evaluate", params, timeout, self.session)
         except AppleWebError as e:
-            if "no such frame" in str(e).lower() or "context" in str(e).lower():
-                self.context = self.top_context()
-                res = self.call("script.evaluate", {"expression": expr, "awaitPromise": True,
-                                                    "target": {"context": self.context}}, timeout)
-            else:
+            # The tab was closed and another is there; not a page that
+            # loaded again while it was asked, as the song may have begun.
+            if "session" not in str(e).lower():
                 raise
-        if res.get("type") == "exception":
-            raise AppleWebError((res.get("exceptionDetails") or {}).get("text") or "error")
+            self.attach()
+            res = self.call("Runtime.evaluate", params, timeout, self.session)
+        wrong = res.get("exceptionDetails")
+        if wrong:
+            words = (wrong.get("exception") or {}).get("description") or wrong.get("text")
+            raise AppleWebError((words or "error").splitlines()[0])
         return (res.get("result") or {}).get("value")
 
-    def top_context(self):
-        tree = self.call("browsingContext.getTree", {"maxDepth": 0})
-        contexts = tree.get("contexts") or []
-        for c in contexts:
-            if str(c.get("url", "")).startswith(APPLE_START):
-                return c["context"]
-        if not contexts:
+    def attach(self):
+        """Take hold of Apple's page."""
+        pages = [t for t in self.call("Target.getTargets", {}).get("targetInfos") or []
+                 if t.get("type") == "page"]
+        if not pages:
             raise AppleWebError("The Apple Music window is closed.")
-        return contexts[0]["context"]
+        page = next((t for t in pages if str(t.get("url", "")).startswith(APPLE_START)),
+                    pages[0])
+        self.target = page["targetId"]
+        self.session = self.call("Target.attachToTarget", {
+            "targetId": self.target, "flatten": True})["sessionId"]
 
     def connect(self):
-        from websockets.sync.client import connect
         end = time.monotonic() + 60
         while True:
             try:
-                self.ws = connect(f"ws://127.0.0.1:{self.port}/session", max_size=None,
-                                  open_timeout=5)
+                self.attach()
                 break
-            except (OSError, Exception) as e:  # noqa: BLE001  (not up yet)
+            except AppleWebError:   # its window isn't there yet
                 if self.gone or time.monotonic() > end:
-                    raise AppleWebError("Firefox didn't start its remote control.") from e
+                    raise AppleWebError("Google Chrome didn't open Apple Music.") from None
                 time.sleep(0.5)
-        self.call("session.new", {"capabilities": {}})
-        self.context = self.top_context()
         # Apple's page sets its player up a few seconds after it loads.
         end = time.monotonic() + 90
         while True:
-            st = json.loads(self.run_js(APPLE_STATUS_JS) or "{}")
+            try:
+                st = json.loads(self.run_js(APPLE_STATUS_JS) or "{}")
+            except AppleWebError:   # the page is only just loading
+                st = {}
             if st.get("ready"):
                 return st
-            if time.monotonic() > end:
+            if self.gone or time.monotonic() > end:
                 raise AppleWebError("Apple Music's web player didn't load. Check the "
                                     "internet connection, and try again.")
             time.sleep(1)
@@ -7947,7 +8001,7 @@ class AppleWeb:
                 if job == "status":
                     self.status_seen(json.loads(self.run_js(APPLE_STATUS_JS, 10) or "{}"))
                 elif job[0] == "activate":
-                    self.call("browsingContext.activate", {"context": self.context})
+                    self.call("Target.activateTarget", {"targetId": self.target})
                 else:
                     expr, problem, stops = job
                     try:
@@ -7958,15 +8012,10 @@ class AppleWeb:
                             self.post("failed", f"{problem} ({e})")
                         elif problem:
                             self.post("message", f"{problem} ({e})")
-            except Exception:  # noqa: BLE001  (Firefox closing; exited() says so)
+            except Exception:  # noqa: BLE001  (Chrome closing; exited() says so)
                 if self.gone:
                     break
                 time.sleep(1)
-        try:
-            self.call("session.end", {}, 5)
-            self.ws.close()
-        except Exception:  # noqa: BLE001
-            pass
 
     def status_seen(self, st):
         if not st.get("ready"):
@@ -8107,6 +8156,11 @@ class AppleWeb:
         self.jobs.put(None)
         self.on_event(self, "ended", None if self.stopping else
                       "The Apple Music window was closed.")
+
+    def __del__(self):
+        for fd in (getattr(self, "to_chrome", None), getattr(self, "from_chrome", None)):
+            if fd is not None:
+                os.close(fd)
 
 
 # ---------- Convert Music: your own music files, to another kind ----------
@@ -15207,7 +15261,7 @@ def run_gui():
             self.note(page, "Search Apple Music for songs, albums and artists. Enter on a "
                       "song plays it, and the songs after it follow; Enter on an album or "
                       "an artist opens it, and Backspace goes back. Songs play in Apple's "
-                      "own web player, in a Firefox window of Sona Media Center's own; the "
+                      "own web player, in a Google Chrome window of Sona Media Center's own; the "
                       "keys in the Now Playing menu work as usual. Sign in to Apple Music "
                       "once to hear whole songs; without it, Apple plays 30 seconds of "
                       "each. Play preview plays the 30 seconds straight away, without "
@@ -15433,7 +15487,7 @@ def run_gui():
             except (AppleWebError, OSError) as e:
                 self.apple = None
                 self.say(str(e) if isinstance(e, AppleWebError)
-                         else f"Firefox couldn't be started: {plain_error(e)}")
+                         else f"Google Chrome couldn't be started: {plain_error(e)}")
                 return None
             return self.apple
 
@@ -15444,7 +15498,7 @@ def run_gui():
             if lib.ready and lib.signed_in:
                 self.say("You are signed in to Apple Music already.")
                 return
-            self.say("Apple's sign-in box is opening in the Apple Music window, in Firefox. "
+            self.say("Apple's sign-in box is opening in the Apple Music window, in Google Chrome. "
                      "Sign in there with your Apple ID. You are told here when you are "
                      "signed in."
                      + ("" if lib.ready else " Apple Music is loading first."))
