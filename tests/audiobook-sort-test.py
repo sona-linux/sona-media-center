@@ -14,13 +14,16 @@ import importlib.util
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import time
 import types
+import wave
 
 import mutagen
 import mutagen.asf
+import mutagen.id3
 
 top = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 scratch = tempfile.mkdtemp(prefix="audiobook-sort-test-")
@@ -111,6 +114,24 @@ check("a collection is by various authors", by["Ghost Stories"] == "various auth
 check("a book without tags has no author, and no folder's name for one",
       by["A Diary"] == by["Notes"] == "", (by["A Diary"], by["Notes"]))
 check("nor has one by an unknown artist", by["Unnamed CD"] == "", by["Unnamed CD"])
+part("Letters/01.mp3", artist="Jane Austen", albumartist="Various Artists")
+part("Letters/02.mp3", artist="Jane Austen", albumartist="Unknown Artist")
+part("Tales/01.mp3", artist="Edgar Allan Poe", albumartist="Various Artists")
+part("Tales/02.mp3", artist="M. R. James", albumartist="Various Artists")
+part("Nameless/01.mp3", albumartist="Various Artists")
+for again in ("", " that an earlier version kept"):
+    by = {b["title"]: b["author"] for b in mc.list_audiobooks()}
+    check(f"an album artist who is nobody doesn't hide the author{again}",
+          (by["Letters"], by["Tales"], by["Nameless"]) == ("Jane Austen", "various authors", "Various Artists"),
+          (by["Letters"], by["Tales"], by["Nameless"]))
+    with open(mc.LIBRARY_CACHE) as f:
+        kept = json.load(f)
+    for _when, info in kept.values():
+        info.pop("author", None)
+    with open(mc.LIBRARY_CACHE, "w") as f:
+        json.dump(kept, f)
+for gone in ("Letters", "Tales", "Nameless"):
+    shutil.rmtree(os.path.join(mc.AUDIOBOOK_DIR, gone))
 part("Dune/00 Introduction.mp3", artist="Some Publisher")
 by = {b["title"]: b["author"] for b in mc.list_audiobooks()}
 check("one file that says something else changes nothing", by["Dune"] == "Frank Herbert", by["Dune"])
@@ -121,6 +142,32 @@ mutagen.File = lambda *a, **k: types.SimpleNamespace(tags=wma, info=None)
 tags = mc.read_tags(os.path.join(mc.AUDIOBOOK_DIR, "Emma/01.wma"))
 check("a WMA file's own name for the author is known", tags["author"] == "Agatha Christie", tags)
 mutagen.File = real
+for kind in ("wav", "aiff"):
+    path = os.path.join(scratch, f"sound.{kind}")
+    if kind == "wav":
+        with wave.open(path, "wb") as f:
+            f.setparams((1, 2, 8000, 0, "NONE", None))
+            f.writeframes(bytes(1600))
+    else:
+        inside = (b"AIFFCOMM" + struct.pack(">IhIhHQ", 18, 1, 800, 16, 0x400B, 0xFA << 56)
+                  + b"SSND" + struct.pack(">III", 1608, 0, 0) + bytes(1600))
+        with open(path, "wb") as f:
+            f.write(b"FORM" + struct.pack(">I", len(inside)) + inside)
+    f = mutagen.File(path)
+    f.add_tags()
+    f.tags.add(mutagen.id3.TPE1(encoding=3, text="Jane Austen"))
+    f.save()
+    check(f"the author in {kind.upper()} files is known too", mc.read_tags(path)["author"] == "Jane Austen",
+          mc.read_tags(path))
+for names, author in ((["Frank Herbert", "Herbert, Frank"], "Frank Herbert"),
+                      (["FRANK HERBERT", "Frank Herbert", "Frank Herbert", "Frank Herbert (read by Scott Brick)"],
+                       "Frank Herbert"),
+                      (["Ambrose Bierce", "Edgar Allan Poe"], "various authors"),
+                      (["[unknown]", "<unknown>", "Unknown Artist", "Author unknown", "-", "?", ""], ""),
+                      (["Unknown", "Jane Austen"], "Jane Austen"),
+                      (["Homer (translator unknown)"], "Homer (translator unknown)")):
+    check(f"files that say {', '.join(names)}: {author or 'nobody'}", mc.book_author(names) == author,
+          mc.book_author(names))
 
 # ----- the order -----
 
@@ -145,7 +192,7 @@ for ways in (("Frank Herbert", "Herbert, Frank", "FRANK HERBERT"),
               "King, Jr., Martin Luther"),
              ("Daphne du Maurier", "du Maurier, Daphne"),
              ("Oliver Sacks", "Oliver Sacks, Ph. D.", "Sacks, Oliver, M.D."),
-             ("Jane Austen", "Austen, Jane, 1775-1817"),
+             ("Jane Austen", "Austen, Jane, 1775-1817", "Jane Austen, LibriVox"),
              ("Stephen King", "Stephen King, Will Patton", "Stephen King, J. K. Rowling",
               "King, Stephen, Patton, Will", "Stephen King 1947 (read by Will Patton)")):
     check(f"{ways[0]} is at one place, whichever way the files say it",
@@ -159,12 +206,28 @@ for said, name in (("Arthur Conan Doyle (1859-1930)", "Arthur Conan Doyle"),
                    ("Terry Pratchett Narrated by Stephen Briggs", "Terry Pratchett"),
                    ("Terry Pratchett - Discworld 10", "Terry Pratchett"),
                    ("Discworld 10 - Terry Pratchett", "Terry Pratchett"),
-                   ("Harry Potter - J. K. Rowling", "Harry Potter - J. K. Rowling"),
+                   ("Stephen King - Will Patton", "Stephen King"),
+                   ("Jane Austen 1775 - LibriVox", "Jane Austen"),
+                   ("1984 - George Orwell", "George Orwell"),
+                   ("2001 A Space Odyssey - Arthur C. Clarke", "Arthur C. Clarke"),
+                   ("LibriVox - Jane Austen", "Jane Austen"),
+                   ("Oliver Sacks Ph. D.", "Oliver Sacks"),
                    ("Stephen King (Author), Will Patton (Narrator)", "Stephen King"),
-                   ("Read by Stephen Fry", "Stephen Fry")):
+                   ("Read by Stephen Fry", "Stephen Fry"),
+                   # Two with one last name, and a title before it: LibriVox has many of both.
+                   ("Jacob & Wilhelm Grimm", "Jacob Grimm"),
+                   ("Stan and Jan Berenstain, read by Ann Smith", "Stan Berenstain"),
+                   ("Karl Marx and Friedrich Engels", "Karl Marx"),
+                   ("Penn & Teller", "Penn"),
+                   ("Alfred, Lord Tennyson", "Alfred Lord Tennyson"),
+                   ("George Gordon, Lord Byron", "George Gordon Lord Byron"),
+                   ("Byron, Lord George Gordon", "Lord George Gordon Byron"),
+                   ("Byron, Lord", "Lord Byron")):
     check(f"{said!r} is filed under {name}", mc.last_name_first(said) == mc.last_name_first(name)
           and mc.last_name_first(said)[0] == mc.natural(name.split()[-1]), mc.last_name_first(said))
-for odd in ("", " ", ",", "&", "Jr.", "Plato", "12", "()", "(Plato)", "[", " - ", "with", "and and",
+check("a name in brackets is one all the same", mc.last_name_first("(Jane Austen)") == mc.last_name_first("Jane Austen"),
+      mc.last_name_first("(Jane Austen)"))
+for odd in ("", " ", ",", "&", "Jr.", "Plato", "12", "()", "(1)", "[", " - ", "with", "and and",
             "\u6751\u4e0a\u6625\u6a39"):
     mc.last_name_first(odd)      # nothing a file may say stops the list
 
@@ -224,13 +287,20 @@ def tools(Gtk):
             event.set_device(Gdk.Display.get_default().get_default_seat().get_pointer())
             Gtk.main_do_event(event)
 
+    # Tab and Shift+Tab, and what the keyboard came to by them.
+    def tab(back=False):
+        from gi.repository import Gdk
+        shift = Gdk.ModifierType.SHIFT_MASK if back else Gdk.ModifierType(0)
+        win.on_window_key(win, types.SimpleNamespace(
+            keyval=Gdk.KEY_ISO_Left_Tab if back else Gdk.KEY_Tab, state=shift))
+
     win = [w for w in Gtk.Window.list_toplevels() if hasattr(w, "ab_list")][-1]
     said = []
     win.say = lambda text, *a, **k: said.append(text)
     lines = lambda: [r.get_accessible().get_name() for r in win.ab_list.get_children()]
     win.chosen = lambda: win.ab_list.get_selected_row().item["book"]["title"]
     names = lambda: [r.item["book"]["title"] for r in win.ab_list.get_children() if getattr(r, "item", None)]
-    return wait, pause, win, said, lines, names, click
+    return wait, pause, win, said, lines, names, click, tab
 
 
 def saved_order():
@@ -240,8 +310,8 @@ def saved_order():
 
 def look():
     """In place of Gtk.main: the Audiobooks page of the window that was made."""
-    from gi.repository import Gdk, Gtk
-    wait, pause, win, said, lines, names, click = tools(Gtk)
+    from gi.repository import Gtk
+    wait, pause, win, said, lines, names, click, tab = tools(Gtk)
     page = win.page_of["audiobooks"]
     sort = page.tab_stops[-1]
     check("the choice is the last stop on the page, and the list still the first",
@@ -262,11 +332,6 @@ def look():
     # Down, Tab, Tab, faster than the list follows the choice. Orca doesn't
     # always say so when the line under the keyboard changes: she had read
     # one book, and Enter would have played another.
-    def tab(back):
-        shift = Gdk.ModifierType.SHIFT_MASK if back else Gdk.ModifierType(0)
-        win.on_window_key(win, types.SimpleNamespace(
-            keyval=Gdk.KEY_ISO_Left_Tab if back else Gdk.KEY_Tab, state=shift))
-
     def move(step, count):
         """What the arrow keys, Home and End do in the list."""
         win.ab_list.get_selected_row().grab_focus()
@@ -390,6 +455,21 @@ def look():
         check(f"and Play from where I stopped plays {BY_AUTHOR[line]} in any order",
               [os.path.dirname(p[0][0]) for p in played]
               == [os.path.join(mc.AUDIOBOOK_DIR, BY_AUTHOR[line])] * 4, played)
+    keep, win.keep_pref = win.keep_pref, lambda key, value: (win.prefs.update({key: value}), 1 / 0)
+    hook, sys.excepthook = sys.excepthook, lambda *a: None
+    sort.emit("move-active", UP)
+    sys.excepthook = hook
+    check("the books are sorted even when the settings can't be saved", wait(lambda: names() == BY_TITLE), names())
+    win.keep_pref = keep
+    sort.emit("move-active", DOWN)
+    wait(lambda: names() == BY_AUTHOR)
+    sort.emit("move-active", UP)
+    win.refresh_books()
+    pause(0.7)
+    check("books that are looked for meanwhile wait for the choice to be said, too", names() == BY_AUTHOR, names())
+    check("and then come in the new order", wait(lambda: names() == BY_TITLE), names())
+    sort.emit("move-active", DOWN)
+    wait(lambda: names() == BY_AUTHOR)
     # For whoever sees the screen: more books than fit in the window.
     for n in range(60):
         part(f"Tale {n}.mp3", artist=f"Zoe Z{99 - n}")
@@ -457,11 +537,26 @@ def look():
 def look_again():
     """The next time the window opens."""
     from gi.repository import Gtk
-    wait, pause, win, said, lines, names, click = tools(Gtk)
+    wait, pause, win, said, lines, names, click, tab = tools(Gtk)
     sort = win.page_of["audiobooks"].tab_stops[-1]
+    # A choice made while the books are looked for, for the first time.
     win.go_to("audiobooks")
+    pause(0.3)
+    sort.emit("move-active", Gtk.ScrollType.STEP_UP)
+    sort.emit("move-active", Gtk.ScrollType.STEP_DOWN)
+    sort.grab_focus()
+    win.refresh_books()
+    wait(lambda: win.books)
+    pause(0.1)
+    check("books that come right after the choice wait for it", lines() == [], lines())
+    tab()
+    tab()
+    check("but not for the keyboard", names() == BY_AUTHOR and win.get_focus() is win.ab_list.get_selected_row(),
+          (names(), win.get_focus()))
+    sort.grab_focus()
     check("next time they are still by author", wait(lambda: names() == BY_AUTHOR), names())
     check("and the choice says so", sort.get_active_text() == "Author", sort.get_active_text())
+    pause(0.3)                   # (until the lines have their places)
     click(win.ab_list.get_row_at_index(0))
     sort.grab_focus()
     sort.emit("move-active", Gtk.ScrollType.STEP_UP)

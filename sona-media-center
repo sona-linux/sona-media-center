@@ -950,11 +950,26 @@ def file_tags(path):
                     "album": first("album"), "title": first("title"),
                     "track": number(first("tracknumber")), "disc": number(first("discnumber")),
                     "length": int(getattr(f.info, "length", 0) or 0),
-                    # (WMA files have names of their own for it.)
-                    "author": artist or first("WM/AlbumArtist") or first("Author")}
+                    # (WMA files have names of their own for it, and so
+                    # have WAV and AIFF files.)
+                    "author": somebody([artist, first("artist"), first("WM/AlbumArtist"),
+                                        first("Author"), first("TPE2"), first("TPE1")])}
     except Exception:  # noqa: BLE001  (an unreadable file still gets listed)
         info = {}
     return info
+
+
+def nobody(name):
+    """Whether this names no one: "Unknown artist", "[unknown]", "-"."""
+    words = re.findall(r"\w+", name.lower())
+    return not words or words[0] == "unknown" or words in (["author", "unknown"], ["artist", "unknown"])
+
+
+def somebody(names):
+    """The first of these that is someone's name. "Various Artists", which
+    the album as a whole may say, counts only if there is no other."""
+    names = [name for name in names if not nobody(name)]
+    return next((name for name in names if not name.lower().startswith("various")), names[0] if names else "")
 
 
 def folder_artist(path):
@@ -1001,7 +1016,7 @@ def scan_files(paths, authors=False):
             if got[1].get("artist") == folder_artist(p):
                 known = False
             else:
-                got[1]["author"] = got[1].get("artist") or ""
+                got[1]["author"] = somebody([got[1].get("artist") or "", got[1].get("track_artist") or ""])
         if not known:
             got = fresh[p] = [mtime, read_tags(p)]
         out[p] = got[1]
@@ -1063,20 +1078,23 @@ def list_audiobooks(top=None):
 def book_author(names):
     """Who a book is by, from what each of its files says: the one that
     most of them name, "various authors" for a collection where nobody has
-    more than half, "" when none of them names anyone. (A CD copied without
-    its names is by "Unknown artist".)"""
-    said = collections.Counter(n for n in names if n and not n.lower().startswith("unknown"))
+    more than half, "" when none of them names anyone."""
+    said = collections.Counter(name for name in names if not nobody(name))
     if not said:
         return ""
-    name, times = said.most_common(1)[0]
+    # One person may be written in several ways: the commonest is shown.
+    people = {}
+    for name, times in said.most_common():
+        people.setdefault(str(last_name_first(name)), [name, 0])[1] += times
+    name, times = max(people.values(), key=lambda person: person[1])
     return name if times * 2 > sum(said.values()) else "various authors"
 
 
 # What belongs to a last name, before it (Ursula K. Le Guin, John le Carré,
-# Daphne du Maurier) and after it (Martin Luther King Jr.). "Various" is one
-# too, so that "Various Artists" are under V.
+# Daphne du Maurier), and what may stand after it (Martin Luther King Jr.).
+# "Various" is one too, so that "Various Artists" are under V.
 NAME_STARTS = {"le", "la", "du", "des", "st", "various"}
-NAME_ENDS = {"jr", "sr", "ii", "iii", "iv", "phd", "md"}
+NAME_ENDS = {"jr", "sr", "ii", "iii", "iv", "phd", "md", "librivox", "audible", "unabridged"}
 
 
 def last_name_first(author):
@@ -1095,23 +1113,36 @@ def last_name_first(author):
 
     # (An old tag holds 30 letters, so a bracket may never be closed.)
     name = re.sub(r"[(\[][^)\]]*[)\]]?", " ", author)
-    # A series and its number may stand before the name or after it.
-    parts = re.split(r"\s[-\u2013\u2014]\s", name)
-    name = " ".join([part for part in parts if not re.search(r"\d", part)] or parts)
+    # A series and its number may stand before the name ("Discworld 10 - "),
+    # or a title. (Four digits after a name are a year.)
+    parts = [part for part in re.split(r"\s[-\u2013\u2014]\s", name)
+             if letters(part) and bare(part.split()) not in NAME_ENDS]
+    parts.sort(key=lambda part: bool(re.search(r"^\W*\d|(?<!\d)\d{1,3}(?!\d)", part)))
+    name = parts[0] if parts else ""
+    # "Jacob and Wilhelm Grimm" have one last name between them.
+    name = re.sub(r"^\s*([^\s,;/&]+)\s+(?:and|&)\s+[^\s,;/&]+\s+(?=[^\W\d_])", r"\1 ", name, flags=re.I)
     parts = re.split(r"[;/&]|\b(?:and|with|read by|narrated by)\b", name, flags=re.I)
-    name = next((part for part in parts if letters(part)), author)
+    name = next((part for part in parts if letters(part)), re.sub(r"[][()]", " ", author))
     name = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.combining(c))
     names = []
     for words in [part.split() for part in name.split(",")]:
-        while words and (bare(words[-1]) in NAME_ENDS or not letters(words[-1])):
-            words.pop()
-        if words and bare(words) not in NAME_ENDS:
-            names.append(words)
+        while words:
+            if bare(words[-2:]) in NAME_ENDS:      # ("Ph. D." is two words)
+                del words[-2:]
+            elif bare(words[-1]) in NAME_ENDS or not letters(words[-1]):
+                words.pop()
+            else:
+                names.append(words)
+                break
     words = names[0] if names else name.split()
     # A comma follows a last name ("García Márquez, Gabriel"), or one
-    # author of several ("Stephen King, Will Patton").
-    if len(names) > 1 and (len(words) == 1 or all(len(bare(w)) == 1 for w in names[1][1:])):
-        words = names[1] + words
+    # author of several ("Stephen King, Will Patton"), or stands before a
+    # title ("Alfred, Lord Tennyson").
+    if len(names) > 1:
+        if bare(names[1][0]) == "lord" and len(names[1]) == 2:
+            words = words + names[1]
+        elif len(words) == 1 or all(len(bare(w)) == 1 for w in names[1][1:]):
+            words = names[1] + words
     at = max(0, len(words) - 1)
     while at and bare(words[at - 1]) in NAME_STARTS:
         at -= 1
@@ -8366,9 +8397,20 @@ def run_gui():
         Tab leaves it instead of going through every row."""
         key = Gdk.keyval_name(event.keyval)
         back = key == "ISO_Left_Tab" or bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+
+        def settle(lb):
+            """A list that is about to change does it before the keyboard
+            comes into it: Orca doesn't always say so when the line under
+            the keyboard changes."""
+            getattr(lb, "settle", lambda: None)()
+
+        def empty(w):
+            if isinstance(w, Gtk.ListBox) and w.get_row_at_index(0) is None:
+                settle(w)
+                return w.get_row_at_index(0) is None
+            return False
         stops = [w for w in stops if w.get_visible() and w.get_sensitive()
-                 and w.get_mapped()
-                 and not (isinstance(w, Gtk.ListBox) and w.get_row_at_index(0) is None)]
+                 and w.get_mapped() and not empty(w)]
         if not stops:
             return False
         focus, here = win.get_focus(), None
@@ -8380,9 +8422,7 @@ def run_gui():
             here = len(stops) - 1 if not back else 0
         stop = stops[(here + (-1 if back else 1)) % len(stops)]
         if isinstance(stop, Gtk.ListBox):
-            # A list that is about to change does it first: Orca doesn't
-            # always say so when the line under the keyboard changes.
-            getattr(stop, "settle", lambda: None)()
+            settle(stop)
             row = stop.get_selected_row() or stop.get_row_at_index(0)
             (row or stop).grab_focus()
         else:
@@ -15506,8 +15546,8 @@ def run_gui():
             return False
 
         def books_sort_changed(self):
+            self.sort_later()       # (first: maybe the settings can't be saved)
             self.keep_pref("audiobook_sort", self.ab_sort.get_active_id())
-            self.sort_later()
 
         def sort_later(self):
             # The list follows a moment later, once your choice has been
@@ -15551,7 +15591,8 @@ def run_gui():
 
             def done(books):
                 self.books = books
-                self.show_books()
+                if not self.sort_source:      # (else sort_settled shows them)
+                    self.show_books()
                 if speak:
                     self.say(f"{len(books)} audiobook{'s' * (len(books) != 1)}.")
                 return False
