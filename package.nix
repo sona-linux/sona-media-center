@@ -7,7 +7,7 @@
 # the outputs (pulseaudio's, suffixed: the computer's own comes first).
 { lib, stdenv, fetchFromGitHub, python3, gtk3, gobject-introspection, wrapGAppsHook3
 , mpv, vlc, pianobar, cdparanoia, ffmpeg-headless, yt-dlp, util-linux, speechd
-, go-librespot, xvfb, xdotool, pipewire, pulseaudio }:
+, libopus, go-librespot, xvfb, xdotool, pipewire, pulseaudio }:
 
 let
   # Spotify search needs go-librespot 0.10.8 or newer (its own /search,
@@ -45,6 +45,10 @@ stdenv.mkDerivation {
     install -Dm755 sona-media-center-pandora-event $out/bin/sona-media-center-pandora-event
     substituteInPlace $out/bin/sona-media-center \
       --replace-fail "#!/usr/bin/env python3" "#!${python}/bin/python3"
+    install -Dm755 chat-bot/sona-chat-bot $out/libexec/sona-chat-bot/sona-chat-bot
+    install -Dm644 chat-bot/mumble.py $out/libexec/sona-chat-bot/mumble.py
+    substituteInPlace $out/libexec/sona-chat-bot/sona-chat-bot \
+      --replace-fail "#!/usr/bin/env python3" "#!${python}/bin/python3"
     install -Dm644 sona-media-center.desktop $out/share/applications/sona-media-center.desktop
     install -Dm644 README.md $out/share/doc/sona-media-center/README.md
     runHook postInstall
@@ -56,6 +60,8 @@ stdenv.mkDerivation {
     wrapProgram $out/bin/sona-media-center "''${gappsWrapperArgs[@]}" \
       --prefix PATH : ${lib.makeBinPath [ mpv vlc pianobar cdparanoia ffmpeg-headless yt-dlp go-librespot' xvfb xdotool ]} \
       --suffix PATH : ${lib.makeBinPath [ util-linux speechd pipewire pulseaudio ]} \
+      --set SONA_CHAT_BOT $out/libexec/sona-chat-bot/sona-chat-bot \
+      --set SONA_LIBOPUS ${lib.getLib libopus}/lib/libopus.so.0 \
       --set SONA_MEDIA_EVENT_HELPER $out/bin/sona-media-center-pandora-event
     # Sona Radio's command, for anyone (or any keyboard shortcut) still
     # using the old name.
