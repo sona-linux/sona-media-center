@@ -28,6 +28,9 @@ Pandora, YouTube, Google or Apple.
   playlist or channel. Videos play as sound only; a playlist plays
   one video after another. Download a video or a whole list as MP3,
   M4A or Opus, or as an MP4 video.
+  Subscribe to channels and see their newest videos in one list, without
+  Shorts, an account or advertisements. The channels you follow on YouTube
+  can be brought in from your web browser or from a Google Takeout file.
 - Music Library: the music in your Music folder, by artist and album,
   with search and shuffle.
 - Show Queue: run a radio show. Build the running order ahead of time

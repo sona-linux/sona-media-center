@@ -176,6 +176,15 @@ YouTube:
   it; videos go in the YouTube folder in Videos. A playlist gets a
   folder of its own. You are told when a download starts and when it
   ends. Stop downloading ends the downloads that are running.
+  Channels: select a video and press Subscribe to the channel. New
+  videos lists the newest videos of all your channels, without Shorts;
+  My channels lists the channels, with how many new videos each has.
+  Enter opens a channel, and Delete unsubscribes. The list is kept on
+  this computer; your YouTube account isn't changed. To bring in the
+  channels you follow on YouTube, press Bring in my channels from a web
+  browser: it uses the sign in of that browser once, and doesn't keep
+  it. Or press Bring them in from a file, for the file that Google
+  Takeout (takeout.google.com) makes of your YouTube subscriptions.
 
 Music Library:
   The music in the Music folder in your home folder, by artist, then
@@ -2802,9 +2811,11 @@ def youtube_item(e):
         # A playlist, or a channel's list of videos, inside a list.
         return {"name": title, "url": url, "folder": True}
     by = e.get("channel") or e.get("uploader") or ""
+    channel = e.get("channel_id") or ""
     bits = [by, "live" if e.get("live_status") == "is_live" else
             (e.get("duration") and how_long(e["duration"])) or ""]
-    return {"name": title, "url": url, "by": by, "about": ", ".join(b for b in bits if b)}
+    return {"name": title, "url": url, "by": by, "channel": channel,
+            "about": ", ".join(b for b in bits if b)}
 
 
 def youtube_list(target, most=YT_LIST_MOST):
@@ -2819,8 +2830,231 @@ def youtube_list(target, most=YT_LIST_MOST):
     if "entries" not in data:
         item = youtube_item(data)
         return data.get("title") or "", [item] if item else []
-    items = [youtube_item(e) for e in data["entries"] if e]
-    return data.get("title") or "", [i for i in items if i]
+    items = [i for i in (youtube_item(e) for e in data["entries"] if e) if i]
+    if data.get("channel_id") and "/playlist" not in (data.get("webpage_url") or ""):
+        # A channel's own page: its videos don't say again whose they are.
+        for i in items:
+            i["channel"] = i.get("channel") or data["channel_id"]
+            i["by"] = i.get("by") or data.get("channel") or ""
+    return data.get("title") or "", items
+
+
+# ----- YouTube channels you subscribe to -----
+#
+# The list is kept here, on this computer (YT_CHANNELS), and has nothing to
+# do with a YouTube account: subscribing here changes nothing there. What is
+# new comes from the feed that YouTube has for every channel (its last 15
+# videos), which needs no account and no key. Shorts are left out.
+#
+# The channels a person already follows can be brought in once: from the
+# file Google Takeout makes, or by letting yt-dlp read YouTube's page of
+# subscriptions with the sign in of a web browser. That sign in is used for
+# this one request, when the person asks for it, and is not kept.
+
+YT_CHANNELS = os.path.join(CONFIG_DIR, "youtube-channels.json")
+# For testing: the address that stands in for YouTube's feeds.
+YT_FEEDS = os.environ.get("SONA_YOUTUBE_FEEDS") or "https://www.youtube.com/feeds/videos.xml"
+YT_CHANNEL_ID = re.compile(r"UC[\w-]{22}")
+YT_NEW_MOST = 200       # videos shown in New videos
+YT_FEED_FRESH = 300     # seconds after which a channel is asked again
+YT_WATCHED_MOST = 5000  # watched videos remembered
+yt_feed_cache = {}      # channel: (when it was asked, its videos)
+
+
+def yt_load():
+    data = load_json(YT_CHANNELS, {})
+    channels = [c for c in data.get("channels", []) if isinstance(c, dict)
+                and YT_CHANNEL_ID.fullmatch(str(c.get("id")))]
+    watched = [w for w in data.get("watched", []) if isinstance(w, str)] \
+        if isinstance(data.get("watched"), list) else []
+    return {"channels": channels, "watched": watched}
+
+
+def yt_add(found):
+    """Subscribe to channels, [(id, title)]. The ones that weren't there."""
+    data = yt_load()
+    have = {c["id"] for c in data["channels"]}
+    new = []
+    for channel, title in found:
+        if channel not in have:
+            have.add(channel)
+            new.append({"id": channel, "title": title or channel, "added": time.time()})
+    data["channels"] = sorted(data["channels"] + new, key=lambda c: c["title"].casefold())
+    if new:
+        save_json(YT_CHANNELS, data)
+    return new
+
+
+def yt_remove(channel):
+    data = yt_load()
+    data["channels"] = [c for c in data["channels"] if c["id"] != channel]
+    save_json(YT_CHANNELS, data)
+
+
+def yt_watched(url):
+    """Remember that a video was played, if it is one of a channel's."""
+    video = youtube_video_id(url)
+    data = yt_load()
+    if video and data["channels"] and video not in data["watched"]:
+        data["watched"] = (data["watched"] + [video])[-YT_WATCHED_MOST:]
+        save_json(YT_CHANNELS, data)
+
+
+def youtube_video_id(url):
+    found = re.search(r"(?:[?&]v=|youtu\.be/|/shorts/|/live/)([\w-]{11})", url or "")
+    return found.group(1) if found else ""
+
+
+def yt_feed_read(data):
+    """The videos in a channel's feed, newest first, without Shorts."""
+    import xml.etree.ElementTree as ET
+    from datetime import datetime
+    root = ET.fromstring(data.lstrip())
+    name = child_text(root, "title")
+    videos = []
+    for entry in root:
+        if local(entry.tag) != "entry":
+            continue
+        url = next((c.get("href") or "" for c in entry if local(c.tag) == "link"), "")
+        title = " ".join(child_text(entry, "title").split())
+        if not title or "/shorts/" in url or not youtube_link(url):
+            continue
+        try:
+            when = datetime.fromisoformat(child_text(entry, "published").replace("Z", "+00:00")
+                                          ).timestamp()
+        except ValueError:
+            when = 0.0
+        videos.append({"id": youtube_video_id(url), "title": title, "url": url, "when": when,
+                       "by": name})
+    return sorted(videos, key=lambda v: v["when"], reverse=True)
+
+
+def yt_check(channels):
+    """Ask for the newest videos of channels, eight at a time. The ones that
+    couldn't be reached."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def ask(c):
+        old = yt_feed_cache.get(c["id"])
+        if old and time.time() - old[0] < YT_FEED_FRESH:
+            return None
+        for again in (True, False):     # YouTube's feeds fail now and then
+            try:
+                videos = yt_feed_read(fetch(f"{YT_FEEDS}?channel_id={c['id']}", timeout=15))
+                yt_feed_cache[c["id"]] = (time.time(), videos)
+                return None
+            except Exception:  # noqa: BLE001  (one channel's trouble is not the others')
+                if not again:
+                    return c
+                time.sleep(0.5)
+
+    with ThreadPoolExecutor(8) as pool:
+        return [c for c in pool.map(ask, channels) if c]
+
+
+def yt_day(when):
+    """The day of a video, as people say it."""
+    if not when:
+        return ""
+    day, now = time.localtime(when), time.localtime()
+    ago = (time.mktime(now[:3] + (12, 0, 0, 0, 0, -1))
+           - time.mktime(day[:3] + (12, 0, 0, 0, 0, -1))) / 86400
+    if ago < 0.5:
+        return "today"
+    if ago < 1.5:
+        return "yesterday"
+    if ago < 6.5:
+        return time.strftime("%A", day)
+    return time.strftime("%B %-d" if day.tm_year == now.tm_year else "%B %-d, %Y", day)
+
+
+def yt_new_rows():
+    """The newest videos of all channels, as rows of a list."""
+    data = yt_load()
+    watched = set(data["watched"])
+    videos = [(v, c) for c in data["channels"] for v in yt_feed_cache.get(c["id"], (0, []))[1]]
+    videos.sort(key=lambda x: x[0]["when"], reverse=True)
+    return [{"name": v["title"], "url": v["url"], "by": c["title"], "channel": c["id"],
+             "about": ", ".join(b for b in (c["title"], yt_day(v["when"]),
+                                            "watched" if v["id"] in watched else "") if b)}
+            for v, c in videos[:YT_NEW_MOST]]
+
+
+def yt_channel_rows():
+    """The channels, each with how many of its videos are new: they came out
+    after you subscribed here, and you haven't played them."""
+    data = yt_load()
+    watched = set(data["watched"])
+    rows = []
+    for c in data["channels"]:
+        got = yt_feed_cache.get(c["id"])
+        n = got and sum(1 for v in got[1] if v["when"] > c.get("added", 0) and v["id"] not in watched)
+        rows.append({"name": c["title"], "opens": True, "channel": c["id"], "by": c["title"],
+                     "mine": True, "url": f"https://www.youtube.com/channel/{c['id']}/videos",
+                     "about": "" if got is None else "nothing new" if not n else
+                     f"{n} new video{'s' * (n != 1)}"})
+    return rows
+
+
+def yt_from_file(path):
+    """The channels in a file: Google Takeout's subscriptions.csv, the whole
+    Takeout zip, or a list (OPML) from another program. [(id, title)]"""
+    import csv
+    import zipfile
+    texts = []
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as z:
+            for info in z.infolist():
+                if info.filename.lower().endswith(".csv") and info.file_size < 20_000_000:
+                    texts.append(z.read(info))
+    elif os.path.getsize(path) < 20_000_000:
+        with open(path, "rb") as f:
+            texts.append(f.read())
+    found = {}
+    for raw in texts:
+        text = raw.decode("utf-8-sig", "replace")
+        if text.lstrip().startswith("<"):
+            for p in opml_read(path):
+                channel = YT_CHANNEL_ID.search(p["feed"])
+                if channel and "youtube.com" in p["feed"]:
+                    found.setdefault(channel.group(0), p["title"])
+            continue
+        # The names of the columns are in the person's language; what is in
+        # them is not: the channel's number, its address and its name. Other
+        # files of a Takeout have channel numbers too, in other places.
+        for row in csv.reader(text.splitlines()):
+            if len(row) == 3 and YT_CHANNEL_ID.fullmatch(row[0].strip()) and "/channel/" in row[1]:
+                found.setdefault(row[0].strip(), row[2].strip())
+    return list(found.items())
+
+
+def yt_from_browser(browser):
+    """The channels followed by whoever is signed in to YouTube in a web
+    browser on this computer. [(id, title)]"""
+    name = dict(BANDCAMP_BROWSERS).get(browser, browser)
+    done = subprocess.run(
+        ["yt-dlp", "--ignore-config", "--cookies-from-browser", browser, "--flat-playlist", "-J",
+         "--no-warnings", "--", "https://www.youtube.com/feed/channels"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+    if done.returncode != 0 or not done.stdout.strip():
+        why = youtube_error(done.stderr)
+        # (Without a sign in YouTube has no such page: "Failed to resolve url".)
+        if re.search(r"log ?in|sign ?in|authenticat|cookies are no longer valid|resolve url", why, re.I):
+            raise RuntimeError(f"{name} isn't signed in to YouTube. Sign in at youtube.com in "
+                               f"{name} first, then try again.")
+        if re.search(r"could not find|no such file|unsupported|keyring|decrypt", why, re.I):
+            raise RuntimeError(f"{name}'s sign ins couldn't be read. Is {name} the browser you "
+                               f"use on this computer? ({why[:160]})")
+        raise RuntimeError(why)
+    found = {}
+    for e in json.loads(done.stdout).get("entries") or []:
+        channel = (e or {}).get("channel_id") or ""
+        if YT_CHANNEL_ID.fullmatch(channel):
+            found.setdefault(channel, " ".join((e.get("channel") or e.get("title") or "").split()))
+    if not found:
+        raise RuntimeError(f"no channels were found. Is {name} signed in to YouTube with the "
+                           "account that follows them?")
+    return list(found.items())
 
 
 def user_dir(kind, default):
@@ -11098,7 +11332,8 @@ def run_gui():
             self.note(page, "Type what to look for and press Enter, or paste the address "
                       "of a video, playlist or channel. Enter plays a video; in a "
                       "playlist, the ones after it follow. Backspace goes back. "
-                      "Downloads go in the YouTube folder in Music, or in Videos.")
+                      "Downloads go in the YouTube folder in Music, or in Videos. "
+                      "New videos lists the newest from the channels you subscribe to here.")
             box = Gtk.Box(spacing=6)
             lab = Gtk.Label(label="Search in:")
             self.yt_where = Gtk.ComboBoxText()
@@ -11141,6 +11376,13 @@ def run_gui():
                                         lambda: self.youtube_download(True)),
                                        ("Stop downloading", self.youtube_download_stop),
                                        ("Back", self.youtube_back)])
+            btns += self.buttons(page, [("New videos", self.youtube_new),
+                                        ("My channels", self.youtube_channels),
+                                        ("Subscribe to the channel", self.youtube_subscribe),
+                                        ("Unsubscribe", self.youtube_unsubscribe)])
+            btns += self.buttons(page, [("Bring in my channels from a web browser...",
+                                         self.youtube_from_browser),
+                                        ("Bring them in from a file...", self.youtube_from_file)])
             self.add_tab(page, "_YouTube", [self.yt_where, self.yt_find, self.yt_list,
                                             self.yt_format] + btns, "youtube")
             page.search_widget = self.yt_find
@@ -11171,9 +11413,10 @@ def run_gui():
             self.yt_trail = []
             self.youtube_open(target, words if search else None, search)
 
-        def youtube_open(self, target, title, search=False):
+        def youtube_open(self, target, title, search=False, get=None):
             """Fetch a search, playlist or channel and show it as a new list
-            on top of the ones already opened."""
+            on top of the ones already opened. get fetches something else:
+            it gives (what to say or None, rows)."""
             row = self.yt_list.get_selected_row()
             keep = row.get_index() if row else 0
             self.fill(self.yt_list, [], "Searching." if search else "Opening.")
@@ -11192,7 +11435,8 @@ def run_gui():
 
             def work():
                 try:
-                    found, error = youtube_list(target, YT_MOST if search else YT_LIST_MOST), None
+                    found = get() if get else youtube_list(target, YT_MOST if search else YT_LIST_MOST)
+                    error = None
                 except subprocess.TimeoutExpired:
                     found, error = None, "YouTube took too long to answer."
                 except RuntimeError as e:  # what yt-dlp said went wrong
@@ -11221,6 +11465,8 @@ def run_gui():
                 self.youtube_show()
                 if search:
                     self.say(f"{len(items)} found.")
+                elif get:
+                    self.say(name)
                 else:
                     self.say(f"{shown}: {len(items)} video{'s' * (len(items) != 1)}.")
                 return False
@@ -11257,7 +11503,166 @@ def run_gui():
             if Gdk.keyval_name(event.keyval) == "BackSpace" and plain(event):
                 self.youtube_back()
                 return True
+            if Gdk.keyval_name(event.keyval) in ("Delete", "KP_Delete") and plain(event) \
+                    and (self.selected_on(self.yt_list) or {}).get("mine"):
+                self.youtube_unsubscribe()
+                return True
             return False
+
+        # ----- YouTube: the channels you subscribe to -----
+        def youtube_mine(self, title, words, rows):
+            """Check the channels, then show rows() as a list."""
+            channels = yt_load()["channels"]
+            if not channels:
+                self.say("You don't subscribe to any channel here yet. Find a video and press "
+                         "Subscribe to the channel, or bring in the channels you follow on "
+                         "YouTube with one of the last two buttons.")
+                return
+            self.say(words)
+
+            def get():
+                bad = yt_check(channels)
+                if len(bad) == len(channels):
+                    raise RuntimeError("none of your channels could be reached. Is the internet "
+                                       "there?")
+                items = rows()
+                said = f"{title}: {len(items)}."
+                if bad:
+                    said += (f" {bad[0]['title']} couldn't be checked." if len(bad) == 1 else
+                             f" {len(bad)} channels couldn't be checked.")
+                return said, items
+
+            # From the start again: this is not inside what was open before.
+            self.yt_trail = []
+            self.youtube_open(title, title, get=get)
+
+        def youtube_new(self):
+            self.youtube_mine("New videos", "Looking for new videos.", yt_new_rows)
+
+        def youtube_channels(self):
+            self.youtube_mine("My channels", "Checking your channels.", yt_channel_rows)
+
+        def youtube_channel_here(self):
+            """(id, name) of the channel of the selected row, or None."""
+            item = self.selected_on(self.yt_list) or {}
+            if YT_CHANNEL_ID.fullmatch(item.get("channel") or ""):
+                return item["channel"], item.get("by") or item["name"]
+            return None
+
+        def youtube_subscribe(self):
+            here = self.youtube_channel_here()
+            if here is None:
+                self.say("Select a video of the channel first.")
+            elif yt_add([here]):
+                self.say(f"Subscribed to {here[1]}.")
+            else:
+                self.say(f"You already subscribe to {here[1]}.")
+
+        def youtube_unsubscribe(self):
+            here = self.youtube_channel_here()
+            if here is None:
+                self.say("Select a channel, or one of its videos, first.")
+                return
+            channel, name = here
+            if channel not in {c["id"] for c in yt_load()["channels"]}:
+                self.say(f"You don't subscribe to {name}.")
+                return
+            yt_remove(channel)
+            if (self.selected_on(self.yt_list) or {}).get("mine"):
+                at = self.yt_list.get_selected_row().get_index()
+                title, items, search = self.yt_trail[-1]
+                items = [i for i in items if i["channel"] != channel]
+                self.yt_trail[-1] = (title, items, search)
+                self.fill(self.yt_list, items, "You don't subscribe to any channel now.")
+                if 0 < at and items:
+                    self.yt_list.select_row(self.yt_list.get_row_at_index(min(at, len(items) - 1)))
+            self.say(f"Unsubscribed from {name}.")
+
+        def youtube_bring_in(self, found):
+            new = yt_add(found)
+            had = len(found) - len(new)
+            self.say(f"{len(new)} channel{'s' * (len(new) != 1)} brought in"
+                     + (f", and {had} you already had" if had else "")
+                     + (". Press New videos to see what they have." if new else "."))
+
+        def youtube_from_browser(self):
+            if not self.youtube_ready():
+                return
+            d = Gtk.Dialog(title="Bring in my channels from a web browser", transient_for=self,
+                           modal=True)
+            d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Bring them in", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.OK)
+            box = d.get_content_area()
+            box.set_spacing(8)
+            box.set_border_width(12)
+            box.add(Gtk.Label(label="This reads the list of channels you follow, once, with the "
+                              "YouTube sign in of your web browser. The sign in isn't kept, and "
+                              "nothing in your YouTube account is changed.", wrap=True, xalign=0,
+                              max_width_chars=60))
+            which = Gtk.ComboBoxText()
+            for key, text in BANDCAMP_BROWSERS:
+                which.append(key, text)
+            which.set_active_id(self.prefs.get("youtube_browser")
+                                or self.prefs.get("bandcamp_browser", "brave"))
+            self.name_combo(which, "The web browser you use YouTube in")
+            lab = Gtk.Label(label="The web browser you use YouTube in:", xalign=0)
+            lab.set_mnemonic_widget(which)
+            box.add(lab)
+            box.add(which)
+            d.show_all()
+            which.grab_focus()
+            ok, browser = d.run() == Gtk.ResponseType.OK, which.get_active_id()
+            d.destroy()
+            if not ok or not browser:
+                return
+            self.keep_pref("youtube_browser", browser)
+            self.say("Asking YouTube for your channels. This can take a minute.")
+
+            def work():
+                try:
+                    found, error = yt_from_browser(browser), None
+                except subprocess.TimeoutExpired:
+                    found, error = None, "YouTube took too long to answer."
+                except RuntimeError as e:
+                    found, error = None, str(e)
+                except Exception as e:  # noqa: BLE001
+                    found, error = None, plain_error(e)
+                GLib.idle_add(done, found, error)
+
+            def done(found, error):
+                if error is not None:
+                    self.say(f"Couldn't bring in your channels: {error}")
+                else:
+                    self.youtube_bring_in(found)
+                return False
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def youtube_from_file(self):
+            d = Gtk.FileChooserDialog(title="Bring in channels from a file", transient_for=self,
+                                      action=Gtk.FileChooserAction.OPEN)
+            d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Bring them in", Gtk.ResponseType.OK)
+            f = Gtk.FileFilter()
+            f.set_name("Google Takeout (zip, csv) and OPML")
+            for end in ("zip", "csv", "opml", "xml"):
+                f.add_pattern("*." + end)
+                f.add_pattern("*." + end.upper())
+            d.add_filter(f)
+            d.set_current_folder(user_dir("DOWNLOAD", "~/Downloads"))
+            path = d.get_filename() if d.run() == Gtk.ResponseType.OK else None
+            d.destroy()
+            if not path:
+                return
+            try:
+                found = yt_from_file(path)
+            except Exception as e:  # noqa: BLE001  (any broken file)
+                self.say(f"Couldn't read that file: {e}")
+                return
+            if found:
+                self.youtube_bring_in(found)
+            else:
+                self.say("There are no YouTube channels in that file. In Google Takeout, choose "
+                         "YouTube, and in it subscriptions.")
 
         def youtube_enter(self):
             row = self.yt_list.get_selected_row()
@@ -11267,7 +11672,7 @@ def run_gui():
                 return
             if not self.youtube_ready():
                 return
-            if item.get("folder"):
+            if item.get("folder") or item.get("opens"):
                 self.say(f"Opening {item['name']}.")
                 self.youtube_open(item["url"], item["name"])
                 return
@@ -11277,7 +11682,7 @@ def run_gui():
             title, items, search = self.yt_trail[-1]
             # A search's results are separate things: one plays. A playlist
             # or a channel carries on with the videos after this one.
-            videos = [item] if search else [i for i in items if not i.get("folder")]
+            videos = [item] if search else [i for i in items if not i.get("folder") and not i.get("opens")]
             self.play_queue([{
                 "source": v["url"], "title": v["name"],
                 "playing": {"name": v["name"], "service": "youtube",
@@ -11293,14 +11698,14 @@ def run_gui():
                 return
             title, items, search = self.yt_trail[-1]
             if whole:
-                videos = [i for i in items if not i.get("folder")]
+                videos = [i for i in items if not i.get("folder") and not i.get("opens")]
             else:
                 row = self.yt_list.get_selected_row()
                 item = getattr(row, "item", None) if row else None
                 if item is None:
                     self.say("Select a video first.")
                     return
-                if item.get("folder"):
+                if item.get("folder") or item.get("opens"):
                     self.say("Open it first, then Download the whole list.")
                     return
                 videos = [item]
@@ -12548,6 +12953,8 @@ def run_gui():
                               fade_in=fade_in)
             self.queue = queue
             p = self.playing
+            if p.get("service") == "youtube":
+                yt_watched(item["source"])
             where = f", from {how_long(start)}" if start else ""
             count = f", {self.queue_word()} {index + 1} of {len(queue)}" if len(queue) > 1 else ""
             speak = not auto or p.get("service") != "music" or self.say_songs_item.get_active()
