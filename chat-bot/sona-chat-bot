@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+"""The music bot for Sona Chat (Mumble): it sits in a channel and plays the
+person's own files, YouTube and radio stations there, from one waiting list.
+
+Sona Media Center starts it and talks to it over its standard input and
+output, one line of JSON for each thing. The first line has the settings
+(DEFAULTS below, the password among them, so that it is never on a command
+line). After that:
+
+    {"do": "play", "items": [{"kind": "file" | "youtube" | "radio",
+                              "source": path or address, "title": "..."}]}
+    {"do": "search", "words": "..."}      plays the first YouTube result
+    {"do": "pause" | "next" | "back" | "stop"}
+    {"do": "volume", "to": 60}
+    {"do": "quit"}
+
+and it says {"event": "state", ...} when something changed, {"event": "note",
+"text": ...} for what a person should hear, and {"event": "over", "text":
+...} when it can't go on. It ends when its input is closed.
+
+People in the channel steer it with text messages (HELP below). They can only
+play files from the folders the person chose, only YouTube, and only stations
+from the person's list: an address of their own could point into the
+person's home network.
+
+Copyright (C) 2026 Chase and the Sona team. GPL-3.0-or-later.
+"""
+
+import array
+import ctypes
+import ctypes.util
+import html
+import json
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import mumble  # noqa: E402
+
+RATE, FRAME = 48000, 960            # 20 milliseconds of stereo sound at a time
+STEP = FRAME / RATE
+FRAME_BYTES = FRAME * 4
+MOST_WAITING = 500
+SOUNDS = {".mp3", ".mp2", ".flac", ".ogg", ".oga", ".opus", ".wav", ".m4a", ".m4b", ".aac", ".wma",
+          ".ape", ".wv", ".aiff", ".aif"}
+YOUTUBE = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be",
+           "www.youtu.be"}
+DEFAULTS = {"host": "sonalinux.com", "port": 64738, "name": "Sona Music", "password": "",
+            "channel": "",              # "" is the main channel
+            "folders": [],              # where people in the channel may look for files
+            "stations": [],             # [{"title", "source"}]
+            "others": True,             # people in the channel may steer it
+            "volume": 60, "bitrate": 128}
+HELP = [("p and words", "plays that from YouTube, a link works too"),
+        ("f and words", "plays one of the files here"),
+        ("r and a name", "plays a radio station, r alone lists them"),
+        ("p alone", "pause or go on"), ("n", "next"), ("b", "back to the one before"),
+        ("s", "stop, and empty the list"), ("v and a number", "volume, 0 to 100"),
+        ("c", "what is playing"), ("q", "what is waiting"), ("h", "this help")]
+
+
+def tell(event, **more):
+    try:
+        print(json.dumps(dict(more, event=event)), flush=True)
+    except OSError:
+        os._exit(0)         # Sona Media Center is gone.
+
+
+def die_with_us():
+    """What we start ends when we end, however that happens."""
+    ctypes.CDLL(None).prctl(1, signal.SIGKILL)
+
+
+# ----- sound -----
+
+class Encoder:
+    """Opus, stereo, made for music."""
+
+    def __init__(self, bitrate):
+        path = os.environ.get("SONA_LIBOPUS") or ctypes.util.find_library("opus")
+        if not path:
+            raise RuntimeError("The Opus library isn't installed.")
+        self.lib = ctypes.CDLL(path)
+        self.lib.opus_encoder_create.restype = ctypes.c_void_p
+        self.lib.opus_encode.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p,
+                                         ctypes.c_int32]
+        self.lib.opus_encoder_ctl.argtypes = [ctypes.c_void_p, ctypes.c_int]    # and one more number
+        wrong = ctypes.c_int()
+        self.state = self.lib.opus_encoder_create(RATE, 2, 2049, ctypes.byref(wrong))
+        if wrong.value or not self.state:
+            raise RuntimeError("The Opus library doesn't work.")
+        self.lib.opus_encoder_ctl(self.state, 4002, ctypes.c_int32(bitrate))    # OPUS_SET_BITRATE
+        self.out = ctypes.create_string_buffer(4000)
+
+    def __call__(self, sound):
+        n = self.lib.opus_encode(self.state, sound, FRAME, self.out, len(self.out))
+        if n < 0:
+            raise RuntimeError(f"Opus error {n}")
+        return self.out.raw[:n]
+
+
+class Source:
+    """One thing that plays: ffmpeg, and for YouTube yt-dlp before it. It is
+    read ahead by some seconds, so that a slow network isn't heard."""
+
+    def __init__(self, item):
+        self.item = item
+        self.ready = queue.Queue(maxsize=400)       # 8 seconds
+        self.parts = []
+        self.words = b""
+        self.closed = False
+        self.whole = False      # all of it has been read
+        ffmpeg = ["ffmpeg", "-nostdin", "-v", "error"]
+        feed = subprocess.DEVNULL
+        if item["kind"] == "youtube":
+            get = self.start(["yt-dlp", "--ignore-config", "--no-playlist", "--no-warnings", "--no-progress", "-q",
+                              "-f", "bestaudio[ext=webm]/bestaudio/best", "-o", "-", "--", item["source"]],
+                             subprocess.DEVNULL)
+            feed = get.stdout
+            ffmpeg += ["-i", "pipe:0"]
+        elif item["kind"] == "radio":
+            # Only the web: a playlist from there must not name files here.
+            ffmpeg += ["-protocol_whitelist", "http,https,tcp,tls,crypto,httpproxy,data",
+                       "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "20",
+                       "-user_agent", "Sona Chat bot", "-i", item["source"]]
+        else:
+            ffmpeg += ["-i", "file:" + item["source"]]
+        self.sound = self.start(ffmpeg + ["-map", "0:a:0", "-ar", str(RATE), "-ac", "2", "-f", "s16le", "pipe:1"],
+                                feed)
+        if feed is not subprocess.DEVNULL:
+            feed.close()
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def start(self, command, feed):
+        p = subprocess.Popen(command, stdin=feed, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             preexec_fn=die_with_us)
+        threading.Thread(target=self.listen, args=(p,), daemon=True).start()
+        self.parts.append(p)
+        return p
+
+    def listen(self, p):
+        for line in p.stderr:
+            if line.strip() and not (p is not self.parts[0] and self.words):
+                self.words = line.strip()       # The first program's trouble is the reason.
+
+    def read(self):
+        while not self.closed:
+            data = self.sound.stdout.read(FRAME_BYTES)
+            if data:
+                self.put(data.ljust(FRAME_BYTES, b"\0"))
+            if len(data) < FRAME_BYTES:
+                break
+        self.whole = True
+        self.put(None)
+
+    def put(self, what):
+        while not self.closed:
+            try:
+                self.ready.put(what, timeout=0.5)
+                return
+            except queue.Full:
+                pass
+
+    def close(self):
+        self.closed = True
+        for p in self.parts:
+            if p.poll() is None:
+                p.kill()
+        for p in self.parts:
+            p.wait()
+
+    def why(self):
+        words = self.words.decode("utf-8", "replace")
+        return re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*)?([\w-]{11}:\s*)?", "", words)[:200]
+
+
+def louder(sound, volume):
+    """The sound at a volume, 0 to 100 percent. It is the square that sounds
+    like half to people."""
+    if volume >= 100:
+        return sound
+    factor = (volume / 100) ** 2
+    return array.array("h", [int(x * factor) for x in array.array("h", sound)]).tobytes()
+
+
+# ----- what can be played -----
+
+def youtube_link(words):
+    if not words.startswith(("http://", "https://")) or " " in words:
+        return False
+    try:
+        return (urllib.parse.urlsplit(words).hostname or "").lower() in YOUTUBE
+    except ValueError:
+        return False
+
+
+def youtube_find(words):
+    """The first video for some words, or the video of a link."""
+    done = subprocess.run(
+        ["yt-dlp", "--ignore-config", "--flat-playlist", "--no-playlist", "--playlist-end", "1", "-J", "--no-warnings",
+         "--", words if youtube_link(words) else f"ytsearch1:{words}"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    if done.returncode != 0 or not done.stdout.strip():
+        return None
+    data = json.loads(done.stdout)
+    e = next((e for e in data.get("entries") or [] if e), None) if "entries" in data else data
+    url = (e or {}).get("webpage_url") or (e or {}).get("url") or ""
+    if not youtube_link(url):
+        return None
+    return {"kind": "youtube", "source": url, "title": " ".join((e.get("title") or "A video").split())}
+
+
+class Files:
+    """The sound files in the folders the person chose."""
+
+    def __init__(self, folders):
+        self.folders = [os.path.realpath(os.path.expanduser(f)) for f in folders]
+        self.found, self.looked = [], None
+
+    def look(self):
+        found = []
+        for top in self.folders:
+            for folder, inside, names in os.walk(top):
+                inside[:] = sorted(d for d in inside if not d.startswith("."))
+                for n in sorted(names):
+                    title, end = os.path.splitext(n)
+                    path = os.path.join(folder, n)
+                    # A link must not lead out of the folder.
+                    if end.lower() in SOUNDS and not n.startswith(".") and \
+                            os.path.realpath(path).startswith(top + os.sep):
+                        where = os.path.relpath(path, top)
+                        found.append((os.path.splitext(where)[0].casefold(), title, path))
+        self.found, self.looked = found, time.monotonic()
+
+    def find(self, words):
+        """The file that fits best: all words are in its name, or else in the
+        names of its folders too."""
+        if self.looked is None or time.monotonic() - self.looked > 300:
+            self.look()
+        wanted = words.casefold().split()
+        fits = [(sum(w in title.casefold() for w in wanted), -len(title), title, path)
+                for where, title, path in self.found if all(w in where for w in wanted)]
+        if not fits:
+            return None
+        _n, _l, title, path = max(fits)
+        return {"kind": "file", "source": path, "title": title}
+
+
+# ----- the bot -----
+
+class Bot:
+    def __init__(self, settings):
+        self.set = dict(DEFAULTS, **{k: v for k, v in settings.items() if k in DEFAULTS})
+        self.files = Files(self.set["folders"])
+        self.volume = min(max(int(self.set["volume"]), 0), 100)
+        self.lock = threading.RLock()
+        self.list, self.at = [], -1     # what was played, plays and waits; the place of what plays
+        self.source = None
+        self.ahead = None               # the one after it, got ready before this one ends
+        self.paused = False
+        self.alone = True               # until somebody was seen in the channel
+        self.client = None
+        self.channel = 0
+        self.over = threading.Event()
+        self.wake = threading.Event()
+        self.texts = queue.Queue(maxsize=50)        # what to write in the channel
+        self.asked = queue.Queue(maxsize=10)        # what people asked for
+
+    # The list. Everything here is called with or takes the lock.
+
+    def now(self):
+        return self.list[self.at] if 0 <= self.at < len(self.list) else None
+
+    def add(self, items):
+        with self.lock:
+            # A radio station never ends, so what comes after it starts at once.
+            idle = self.source is None or self.now()["kind"] == "radio"
+            items = items[:max(MOST_WAITING - len(self.list) + self.at + 1, 0)]
+            first = len(self.list)
+            self.list += items
+            if idle and items:
+                self.go(first)
+            self.changed()
+            return len(items), not idle
+
+    def go(self, at):
+        """Plays what is at a place of the list, or nothing."""
+        with self.lock:
+            old, self.source = [self.source], None
+            self.at, self.paused = at, False
+            item = self.now()
+            ready, self.ahead = self.ahead, None
+            if ready and ready.item is not item:
+                old.append(ready)
+                ready = None
+            if item:
+                try:
+                    self.source = ready or Source(item)
+                except OSError as e:
+                    self.note(f"{item['title']} can't be played: {e.strerror or e}")
+                self.write(f"Playing: {item['title']}")
+            elif self.at >= len(self.list):
+                self.at = len(self.list)
+        for source in old:
+            if source:
+                source.close()
+        self.changed()
+        self.wake.set()
+
+    def prepare(self, source):
+        """Starts to read the next one while the last seconds of this one
+        play, so that there is no pause between them."""
+        with self.lock:
+            following = self.list[self.at + 1:self.at + 2]
+            if self.source is source and self.ahead is None and following and following[0]["kind"] != "radio":
+                try:
+                    self.ahead = Source(following[0])
+                except OSError:
+                    pass            # It is tried again, and told, when its time comes.
+
+    def step(self, by):
+        with self.lock:
+            to = self.at + by
+            if not 0 <= to < len(self.list):
+                return False
+            self.go(to)
+            return True
+
+    def stop(self):
+        with self.lock:
+            was = bool(self.list)
+            self.list = []
+            self.go(-1)
+            return was
+
+    def pause(self):
+        with self.lock:
+            if self.source is None:
+                return None
+            self.paused = not self.paused
+            self.changed()
+            self.wake.set()
+            return self.paused
+
+    def louder(self, to):
+        self.volume = min(max(int(to), 0), 100)
+        self.changed()
+
+    def changed(self):
+        with self.lock:
+            item = self.now() if self.source else None
+            tell("state", connected=self.client is not None, playing=item["title"] if item else "",
+                 paused=self.paused, alone=self.alone, volume=self.volume,
+                 waiting=[i["title"] for i in self.list[self.at + 1:][:100]] if item else [],
+                 more=max(len(self.list) - self.at - 101, 0) if item else 0)
+
+    def note(self, text):
+        tell("note", text=text)
+
+    # Sound goes out here, one frame every 20 milliseconds.
+
+    def play(self):
+        encode, client, due, silent = None, None, 0.0, True
+        while not self.over.is_set():
+            with self.lock:
+                source, c = self.source, self.client
+                quiet = source is None or self.paused or self.alone or c is None
+            if quiet:
+                if not silent and c is client and c is not None:
+                    self.send(c, encode(bytes(FRAME_BYTES)), True)
+                silent = True
+                self.wake.wait(0.2)
+                self.wake.clear()
+                continue
+            if c is not client:
+                # What the server allows counts the packets' own weight too.
+                room = (c.bandwidth or 10 ** 9) - 25000
+                encode, client = Encoder(max(min(int(self.set["bitrate"]) * 1000, room), 24000)), c
+            try:
+                sound = source.ready.get(timeout=0.1)
+            except queue.Empty:
+                due = 0.0           # The network is slow. It goes on when there is more.
+                continue
+            if sound is None:
+                self.ended(source)
+                continue
+            now = time.monotonic()
+            if silent or now - due > 0.5:
+                due = now           # A new beginning, or the computer was asleep.
+            silent = False
+            self.send(c, encode(louder(sound, self.volume)), False)
+            source.heard = True
+            if source.whole and self.ahead is None:
+                self.prepare(source)
+            due += STEP
+            # A few frames ahead, so that a busy computer isn't heard.
+            ahead = due - time.monotonic() - 0.06
+            if ahead > 0:
+                time.sleep(ahead)
+
+    def send(self, client, frame, last):
+        try:
+            client.send_voice(frame, last=last, frames=2)
+        except OSError:
+            client.close()
+
+    def ended(self, source):
+        with self.lock:
+            if self.source is not source:
+                return
+            if not getattr(source, "heard", False):
+                self.note(f"{source.item['title']} couldn't be played. {source.why()}".strip())
+                self.write(f"I couldn't play {source.item['title']}.")
+            self.go(self.at + 1)
+
+    # Text in the channel. The server takes about one message a second.
+
+    def write(self, text, to=None):
+        try:
+            self.texts.put_nowait((text, to))
+        except queue.Full:
+            pass
+
+    def writer(self):
+        while not self.over.is_set():
+            text, to = self.texts.get()
+            c = self.client
+            if c is None:
+                continue
+            words = html.escape(text, quote=False).replace("\n", "<br/>")
+            try:
+                c.send_private(words, to) if to is not None else c.send_text(words, [self.channel])
+            except OSError:
+                pass
+            time.sleep(1.1)
+
+    def heard(self, client, actor, channels, message):
+        """A text message came. Only what is clearly meant for the bot counts:
+        this channel is for talking."""
+        if actor is None or actor == client.session or actor not in client.users:
+            return
+        private = not channels
+        if not private and self.channel not in channels:
+            return
+        words = html.unescape(re.sub(r"<[^>]+>", " ", message))
+        words = " ".join(words.split())[:300].removeprefix("!")
+        letter, _, rest = words.partition(" ")
+        letter, rest = letter.lower(), rest.strip()
+        good = letter in ("n", "b", "s", "c", "q", "h") and not rest or letter in ("p", "r") \
+            or letter == "f" and rest or letter == "v" and rest.isdigit()
+        if not good:
+            if private:
+                self.write("I don't know that. h is the help.", actor)
+            return
+        to = actor if private else None
+        if not self.set["others"] and letter not in ("c", "q", "h"):
+            self.write("Only the person who runs me can do that now.", to)
+            return
+        try:
+            self.asked.put_nowait((letter, rest, to))
+        except queue.Full:
+            self.write("One moment, please. I'm still busy with what was asked before.", to)
+
+    def servant(self):
+        """Does what people in the channel ask for, one after the other."""
+        while not self.over.is_set():
+            letter, rest, to = self.asked.get()
+            try:
+                answer = self.serve(letter, rest)
+            except Exception as e:  # noqa: BLE001  (one bad wish must not end the bot)
+                print(f"{type(e).__name__}: {e}", file=sys.stderr)
+                answer = "That didn't work."
+            if answer:
+                self.write(answer, to)
+
+    def serve(self, letter, rest):
+        if letter == "h":
+            return "\n".join(f"{keys}: {what}" for keys, what in HELP if self.files.folders or keys[0] != "f")
+        if letter == "p" and rest:
+            if rest.startswith(("http://", "https://")) and not youtube_link(rest):
+                return "I only take links from YouTube."
+            return self.added(youtube_find(rest), "I found nothing on YouTube for that.")
+        if letter == "f":
+            if not self.files.folders:
+                return "There are no files to choose from."
+            return self.added(self.files.find(rest), "There is no file with those words.")
+        if letter == "r":
+            names = [s for s in self.set["stations"] if rest.casefold() in s["title"].casefold()]
+            if not rest or not names:
+                every = ", ".join(s["title"] for s in self.set["stations"])
+                return ("" if not rest else "There is no such station. ") + (
+                    f"Stations: {every}." if every else "There are no stations in the list.")
+            return self.added(dict(names[0], kind="radio"), "")
+        if letter == "p":
+            paused = self.pause()
+            return "Nothing is playing." if paused is None else "Paused." if paused else "Going on."
+        if letter == "n":
+            return "" if self.step(1) else "Nothing is waiting."
+        if letter == "b":
+            return "" if self.step(-1) else "There is nothing before this."
+        if letter == "s":
+            return "Stopped." if self.stop() else "Nothing is playing."
+        if letter == "v":
+            self.louder(rest[:4])
+            return f"Volume {self.volume}."
+        with self.lock:
+            item, waiting = self.now() if self.source else None, self.list[self.at + 1:]
+        if letter == "c" or not item:
+            return f"{'Paused' if self.paused else 'Playing'}: {item['title']}" if item else "Nothing is playing."
+        lines = [f"{n}. {i['title']}" for n, i in enumerate(waiting[:10], 1)]
+        if len(waiting) > 10:
+            lines.append(f"and {len(waiting) - 10} more")
+        return "\n".join(lines) or "Nothing is waiting."
+
+    def added(self, item, nothing):
+        if item is None:
+            return nothing
+        n, waits = self.add([item])
+        if not n:
+            return "The list is full."
+        return f"Added: {item['title']}" if waits else ""       # What starts is said anyway.
+
+    # The connection.
+
+    def people(self):
+        """Whether anybody is in the channel to hear it. Other bots don't count."""
+        c = self.client
+        if c is None:
+            return
+        there = [u for s, u in list(c.users.items()) if s != c.session and u["channel"] == self.channel
+                 and not re.search(r"\bbot\b", u["name"], re.I)]
+        if self.alone != (not there):
+            with self.lock:
+                self.alone = not there
+            self.changed()
+            self.wake.set()
+
+    def join(self):
+        s = self.set
+        c = mumble.Client(s["host"], int(s["port"]), s["name"], password=s["password"],
+                          log=lambda t: print(t, file=sys.stderr))
+        c.on_text = lambda actor, channels, message: self.heard(c, actor, channels, message)
+        c.connect()
+        self.channel = 0
+        if s["channel"]:
+            found = [i for i, ch in list(c.channels.items()) if ch["name"].casefold() == s["channel"].casefold()]
+            if found:
+                self.channel = found[0]
+                c.set_own_state(channel_id=self.channel)
+            else:
+                self.note(f"There is no channel called {s['channel']}. I'm in the main channel.")
+        c.set_own_state(comment="Plays music. Write h for the help.")
+        return c
+
+    def stay(self):
+        """Keeps the bot on the server until it is told to go."""
+        wait, before = 0, False
+        while not self.over.is_set():
+            began = time.monotonic()
+            try:
+                c = self.join()
+            except mumble.Rejected as e:
+                if not before:
+                    tell("over", text=f"The server didn't let the bot in: {e}")
+                    self.quit()
+                    return
+                why = str(e)        # The old connection is still there for a while.
+            except OSError as e:
+                why = "its certificate can't be trusted" if "CERTIFICATE" in str(e).upper() else \
+                    str(e.strerror or e) or type(e).__name__
+                if not before:
+                    tell("over", text=f"The chat server couldn't be reached: {why}")
+                    self.quit()
+                    return
+            else:
+                self.client = c
+                self.note(f"The bot is back in the channel as {self.set['name']}." if before else
+                          f"The bot is in the channel as {self.set['name']}.")
+                before = True
+                self.people()
+                self.changed()
+                self.wake.set()
+                while not c.closed.wait(1) and not self.over.is_set():
+                    self.people()
+                self.client = None
+                c.close()
+                if self.over.is_set():
+                    return
+                self.changed()
+                self.note("The bot lost the chat server. It tries again.")
+                why = ""
+            wait = 5 if time.monotonic() - began > 60 else min(max(wait * 2, 5), 60)
+            if why:
+                print(why, file=sys.stderr)
+            self.over.wait(wait)
+
+    def quit(self):
+        self.over.set()
+        self.wake.set()
+        with self.lock:
+            old, self.source, self.ahead = [self.source, self.ahead], None, None
+        for source in old:
+            if source:
+                source.close()
+
+    # What Sona Media Center asks for.
+
+    def do(self, r):
+        do = r.get("do")
+        if do == "play":
+            items = [{k: str(i.get(k) or "") for k in ("kind", "source", "title")} for i in r.get("items") or []]
+            items = [i for i in items if i["kind"] in ("file", "youtube", "radio") and i["source"]
+                     and (i["kind"] == "file" or i["source"].startswith(("http://", "https://")))]
+            n, waits = self.add(items)
+            if waits and n:
+                self.note(f"Added: {items[0]['title']}." if n == 1 else f"Added {n}.")
+            elif not n:
+                self.note("There was nothing to play, or the list is full.")
+        elif do == "search":
+            threading.Thread(target=self.search, args=(str(r.get("words") or ""),), daemon=True).start()
+        elif do == "pause":
+            paused = self.pause()
+            self.note("The bot isn't playing anything." if paused is None else "Paused." if paused else "Going on.")
+        elif do == "next":
+            if not self.step(1):
+                self.note("Nothing is waiting.")
+        elif do == "back":
+            if not self.step(-1):
+                self.note("There is nothing before this.")
+        elif do == "stop":
+            self.note("Stopped." if self.stop() else "The bot isn't playing anything.")
+        elif do == "volume":
+            self.louder(r.get("to") or 0)
+
+    def search(self, words):
+        try:
+            answer = self.added(youtube_find(words), "Nothing was found on YouTube.")
+        except Exception as e:  # noqa: BLE001
+            answer = f"YouTube couldn't be searched: {e}"
+        if answer:
+            self.note(answer)
+
+    def run(self, lines):
+        for work in (self.stay, self.play, self.writer, self.servant):
+            threading.Thread(target=self.guarded, args=(work,), daemon=True).start()
+        threading.Thread(target=self.follow, args=(lines,), daemon=True).start()
+        self.over.wait()
+        c = self.client
+        if c:
+            c.close()
+        time.sleep(0.2)
+
+    def guarded(self, work):
+        try:
+            work()
+        except Exception as e:  # noqa: BLE001
+            print(f"{work.__name__}: {type(e).__name__}: {e}", file=sys.stderr)
+            tell("over", text=f"The bot had a fault and stopped: {e}")
+            self.quit()
+
+    def follow(self, lines):
+        for line in lines:
+            try:
+                r = json.loads(line)
+                if r.get("do") == "quit":
+                    break
+                self.do(r)
+            except Exception as e:  # noqa: BLE001
+                print(f"not understood: {type(e).__name__}: {e}", file=sys.stderr)
+        self.quit()
+
+
+def main():
+    first = sys.stdin.readline()
+    if not first.strip():
+        sys.exit("Sona Media Center starts this program, with its settings as the first line of its input.")
+    bot = Bot(json.loads(first))
+    signal.signal(signal.SIGTERM, lambda *_a: bot.quit())
+    bot.run(sys.stdin)
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()
