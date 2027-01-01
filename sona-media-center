@@ -4813,6 +4813,59 @@ def free_fetch(files, work, progress, should_stop, who):
     return names
 
 
+class StreamVolume:
+    """The volume of the sound a program is playing, by its process number,
+    set in the sound system. It is heard at once: a program's own volume may
+    come before the seconds of sound it keeps ready (pianobar's five)."""
+
+    def __init__(self, pid):
+        self.pid = str(pid)
+        self.lock = threading.Lock()
+        self.wanted = None        # percent
+        self.working = False
+
+    def streams(self):
+        out = subprocess.run(["pactl", "-f", "json", "list", "sink-inputs"],
+                             capture_output=True, text=True, timeout=5).stdout
+        return [str(s["index"]) for s in json.loads(out or "[]")
+                if str((s.get("properties") or {}).get("application.process.id")) == self.pid]
+
+    def set(self, percent):
+        """In the background, so that the window never waits for it. Of many
+        presses in a row, the last one counts."""
+        with self.lock:
+            self.wanted = percent
+            if self.working:
+                return None
+            self.working = True
+        thread = threading.Thread(target=self.work, daemon=True)
+        thread.start()
+        return thread
+
+    def work(self):
+        tries = 0
+        while True:
+            with self.lock:
+                wanted = self.wanted
+            done = False
+            try:
+                for stream in self.streams():
+                    done = subprocess.run(["pactl", "set-sink-input-volume", stream, f"{wanted}%"],
+                                          capture_output=True, timeout=5).returncode == 0 or done
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+                pass
+            with self.lock:
+                if self.wanted != wanted:
+                    tries = 0
+                    continue
+                # Between two songs there may be no sound to set for a moment.
+                if done or tries >= 12:
+                    self.working = False
+                    return
+            tries += 1
+            time.sleep(0.25)
+
+
 # ---------- pianobar: Pandora ----------
 
 def pandora_account():
@@ -4875,7 +4928,7 @@ class Pianobar:
     Pandora can't be reached to sign in, ("song", dict), ("paused", bool),
     ("message", text), ("rated", text) and ("ended", message or None)."""
 
-    def __init__(self, glib, on_event):
+    def __init__(self, glib, on_event, volume=None):
         self.glib = glib
         self.on_event = on_event
         self.stations = None      # None until Pandora sends them
@@ -4908,6 +4961,9 @@ class Pianobar:
                               glib.IOCondition.IN | glib.IOCondition.HUP, self.read_output)]
         glib.child_watch_add(glib.PRIORITY_DEFAULT, self.proc.pid, self.exited)
         self.login_seen = False
+        # Percent, as the sound system counts it. None: it was never changed.
+        self.vol = volume
+        self.stream = StreamVolume(self.proc.pid) if shutil.which("pactl") else None
 
     def write_event_setting(self):
         """Point pianobar's eventcmd at the helper, keeping the rest."""
@@ -5058,8 +5114,21 @@ class Pianobar:
             self.type("t")
 
     def volume(self, step):
-        if self.playing:
+        """Not with pianobar's own keys: it changes the sound before the five
+        seconds of it that it keeps ready, so that was heard late."""
+        if not self.playing:
+            return
+        if self.stream is None:
             self.type(")" if step > 0 else "(")
+            return
+        self.vol = int(max(0, min(130, (100 if self.vol is None else self.vol) + step)))
+        self.stream.set(self.vol)
+        self.on_event(self, "volume", self.vol)
+
+    def same_volume(self):
+        """A new song may come as a new sound: it gets the volume too."""
+        if self.stream is not None and self.vol is not None:
+            self.stream.set(self.vol)
 
     def exited(self, pid, status):
         # Read what is left, then stop watching before the file numbers
@@ -11011,7 +11080,7 @@ def run_gui():
                 return
             if isinstance(self.player, (Mpv, Vlc)):
                 self.asked = "volume"
-            else:
+            elif not (isinstance(self.player, Pianobar) and self.player.stream):
                 self.say("Louder." if step > 0 else "Quieter.")
             self.player.volume(step)
 
@@ -11366,7 +11435,7 @@ def run_gui():
             if not self.pandora_stations:
                 self.fill(self.pd_list, [], "Signing in to Pandora.")
             try:
-                self.pandora = Pianobar(GLib, self.on_pandora)
+                self.pandora = Pianobar(GLib, self.on_pandora, self.prefs.get("pandora_volume"))
             except OSError as e:
                 self.pandora = None
                 self.say(f"Couldn't start Pandora: {e}")
@@ -11402,7 +11471,14 @@ def run_gui():
                 return
             if bar is not self.pandora:
                 return
-            if kind == "offline":
+            if kind == "song":
+                bar.same_volume()
+            if kind == "volume":
+                self.say(f"Volume {data}.")
+                # Kept for next time, apart from the other players' volume.
+                self.prefs["pandora_volume"] = data
+                save_json(PREFS, self.prefs)
+            elif kind == "offline":
                 # The network's fault, not the password's: the sign in is
                 # kept, to be tried again when Pandora is next opened.
                 self.pandora_end(False)
