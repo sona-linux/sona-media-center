@@ -5,8 +5,8 @@ Sona Media Center was called Sona Radio; the sona-radio command still starts it.
 
 The window is laid out like Sona Manager: a list of categories down the
 left, and one page for each. Tab moves around the page you are on,
-Control+Page Down and Control+Page Up change category, F10 opens the
-menus and F1 is the keyboard help.
+Control+Page Down and Control+Page Up change category, Alt by itself or
+F10 opens the menus and F1 is the keyboard help.
 
 iHeartRadio and TuneIn stations play with mpv. Pandora plays with
 pianobar, and needs a Pandora account (Pandora only works in the United
@@ -100,9 +100,10 @@ Alt and a category's underlined letter goes straight to it:
   letter of their names is taken.)
   Show Queue, Apple Music, Convert Music and the two bots have no Alt
   key, as every letter is taken: choose them in the list of categories,
-  or with Control+Page Down. (The Show Queue menu can be reached with F10
-  and the Right arrow; it has Go to the Show Queue.)
-F10: the menus.
+  or with Control+Page Down. (The Show Queue menu: press Alt and let
+  go, then the Right arrow twice; it has Go to the Show Queue.)
+Alt, pressed and let go by itself, or F10: the menus. Alt+D, N and H open
+Media, Now Playing and Help.
 Control+O: play an address: a radio station's stream, or a YouTube,
 SoundCloud or other page whose sound can be played. Keep it in
 Favorites if you like.
@@ -8816,6 +8817,43 @@ def run_gui():
             stop.grab_focus()
         return True
 
+    def alt_opens_menus(win):
+        """Alt pressed and let go, with no other key in between, opens the menu
+        bar of win at its first menu, as F10 does and as on Windows. Alt with a
+        letter, Alt+Tab, and Alt as part of a screen reader's own command do not.
+        (F10 stays. The same few lines are in Sona's other programs.)"""
+        alone = [False]
+        others = (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+                  | Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.SUPER_MASK
+                  | Gdk.ModifierType.MOD4_MASK)
+
+        def f10(time):
+            ev = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+            ev.key.window = win.get_window()
+            ev.key.keyval = Gdk.KEY_F10
+            ev.key.send_event = True
+            ev.key.time = time
+            ev.set_device(Gdk.Display.get_default().get_default_seat().get_keyboard())
+            win.emit("key-press-event", ev)
+
+        def see(_win, event):
+            # "event" comes before the window's own key handlers, so a key that
+            # one of them uses up is seen here too.
+            kind = event.type
+            if kind == Gdk.EventType.KEY_PRESS:
+                alone[0] = (event.key.keyval in (Gdk.KEY_Alt_L, Gdk.KEY_Alt_R)
+                            and not event.key.state & others)
+            elif kind == Gdk.EventType.KEY_RELEASE:
+                opens = alone[0] and event.key.keyval in (Gdk.KEY_Alt_L, Gdk.KEY_Alt_R)
+                alone[0] = False
+                if opens:
+                    f10(event.key.time)
+                    return True
+            elif kind in (Gdk.EventType.FOCUS_CHANGE, Gdk.EventType.GRAB_BROKEN):
+                alone[0] = False
+            return False
+        win.connect("event", see)
+
     class Window(Gtk.Window):
         # Set again in __init__; here too, for the checks, which make a
         # Window without it (checks/video-test.py).
@@ -8889,6 +8927,7 @@ def run_gui():
             self.add(vbox)
 
             menubar = Gtk.MenuBar()
+            alt_opens_menus(self)
             vbox.pack_start(menubar, False, False, 0)
             self.vlc_item = Gtk.CheckMenuItem.new_with_mnemonic("Play Everything with _VLC")
             self.vlc_item.set_active(self.prefs.get("use_vlc", False))
@@ -8939,7 +8978,7 @@ def run_gui():
                 (self.say_songs_item, None, None),
             ]))
             # The show queue's menu has no underlined letter: Alt and every
-            # letter already goes to a category or a menu. F10, then Right.
+            # letter already goes to a category or a menu. Alt alone, then Right twice.
             menubar.append(self.make_menu("Show Queue", accel, [
                 ("_Go to the Show Queue", lambda: self.go_to_category("show"), None),
                 ("_Play From the Selected Song (Enter)", self.show_play, None),

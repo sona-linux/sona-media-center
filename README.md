@@ -242,7 +242,7 @@ The window has a list of categories on the left and a page for each.
   Control+Shift+Up and Control+Shift+Down change the speed.
 - Podcasts: Delete unsubscribes. Episodes: Backspace goes back.
 - YouTube: Enter plays a video or opens a playlist. Backspace goes back.
-- F1: keyboard help. F10: the menus. Control+Q: quit.
+- F1: keyboard help. Alt by itself, or F10: the menus. Control+Q: quit.
 
 Everything Sona Media Center says is also written in the Log category.
 
