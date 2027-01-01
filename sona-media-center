@@ -4977,6 +4977,20 @@ def pianobar_own_volume():
     return was
 
 
+def pianobar_forget_station():
+    """pianobar goes on with the last station by itself when it is started.
+    Not this time: another one was picked, or something else is playing."""
+    try:
+        with open(PIANOBAR_STATE) as f:
+            lines = f.read().splitlines()
+        kept = [ln for ln in lines if ln.partition("=")[0].strip() != "autostart_station"]
+        if kept != lines:
+            with open(PIANOBAR_STATE, "w") as f:
+                f.write("\n".join(kept) + "\n")
+    except OSError:
+        pass
+
+
 def as_loud(percent, decibels):
     """The sound system's percent that is as loud as this percent of a sound
     that was turned down (or up) by this many decibels. Its percents are
@@ -5127,6 +5141,9 @@ class Pianobar:
                 index, self.pending = self.pending, None
                 self.choose(index)
         elif kind == "songstart":
+            # It may have gone on with the last station by itself; then it
+            # never asks which one, and another is picked with its s key.
+            self.chosen = True
             self.playing = True
             self.paused = False
             self.on_event(self, "song", {
@@ -5140,8 +5157,10 @@ class Pianobar:
                                         "songshelf": "Won't play this song for a month."}[kind])
             else:
                 self.on_event(self, "message", f"Pandora didn't take that: {problem}")
-        elif kind == "stationfetchplaylist" and not ok:
-            self.on_event(self, "message", f"Pandora couldn't get songs for this station: {problem}")
+        elif kind == "stationfetchplaylist":
+            self.chosen = True
+            if not ok:
+                self.on_event(self, "message", f"Pandora couldn't get songs for this station: {problem}")
         elif kind == "songfinish":
             pass
 
@@ -5156,7 +5175,14 @@ class Pianobar:
             self.type(f"{index}\n")
         else:
             # s asks for the station again, from the list pianobar has.
+            if self.paused:
+                self.hush(False)
             self.type(f"s{index}\n")
+
+    def hush(self, on=True):
+        """Paused, or not, without a word."""
+        self.paused = on
+        self.type("S" if on else "P")
 
     def pause(self):
         """Pause, or carry on. pianobar's own keys for each (S and P), not
@@ -11568,6 +11594,8 @@ def run_gui():
                 self.say("Signing in to Pandora.")
             if not self.pandora_stations:
                 self.fill(self.pd_list, [], "Signing in to Pandora.")
+            if station is not None or self.player is not None:
+                pianobar_forget_station()
             try:
                 one = self.one_volume()
                 self.pandora = Pianobar(GLib, self.on_pandora, 100 if one else self.prefs.get("pandora_volume"),
@@ -11656,7 +11684,16 @@ def run_gui():
                     text += f", from {data['album']}"
                 if data["liked"]:
                     text += ", liked"
-                if self.player is not bar:
+                if self.player is None:
+                    # pianobar went on with the last station when Pandora was
+                    # opened: it is what this window plays now.
+                    self.player = bar
+                    self.level_player()
+                    self.playing = {"name": data["station"] or "Pandora", "service": "pandora"}
+                    self.say(f"Going on with {self.playing['name']}.")
+                elif self.player is not bar:
+                    # Something else was started meanwhile: not both at once.
+                    bar.hush()
                     return
                 self.now = text
                 station = data["station"] or self.playing.get("name", "Pandora")

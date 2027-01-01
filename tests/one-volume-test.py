@@ -157,6 +157,81 @@ def story():
     check(near(got, full * 0.6 ** 3) and said[-1] == "Volume 60.", "and the same keys turn it up", got)
     bar.stop(now=True)
     win.player = win.pandora = None
+    run(0.5)
+
+    # Opening Pandora: pianobar goes on with the last station by itself.
+    with open("/tmp/bin/pianobar", "w") as f:
+        f.write(f"""#!{sys.executable}
+import ctypes, os, subprocess, sys
+state, out = open("/tmp/h/c/sona-media-center/pianobar/state").read(), os.environ["SONA_MEDIA_EVENTS"]
+def tell(kind, **info):
+    with open(out, "w") as f:
+        f.write(kind + "\\n" + "".join(f"{{k}}={{v}}\\n" for k, v in dict(pRet=1, wRet=0, **info).items())
+                + "@@sona-media-center-end@@\\n")
+def song(station):
+    tell("stationfetchplaylist")
+    tell("songstart", artist="Somebody", title="A song", album="", stationName=station, rating=0)
+names = ["Jazz", "Blues"]
+tell("userlogin")
+tell("usergetstations", stationCount=2, station0=names[0], station1=names[1])
+asks = "autostart_station" not in state
+tone = None
+def play():
+    global tone
+    tone = tone or subprocess.Popen(["pacat", "--format=s16le", "--rate=16000", "--channels=1", "/tmp/tone.raw"],
+                                    preexec_fn=lambda: ctypes.CDLL(None).prctl(1, 15))   # ends with this one
+if not asks:
+    play()
+    song("Jazz")
+log = open("/tmp/typed", "a", buffering=1)
+for line in iter(lambda: sys.stdin.read(1), ""):
+    log.write(line)
+    if line in "01":
+        picked = line
+    if line == "s":
+        asks = True
+    if line == "\\n" and asks:
+        asks = False
+        play()
+        song(names[int(picked)])
+""")
+    state_file = "/tmp/h/c/sona-media-center/pianobar/state"
+
+    def remember():
+        with open(state_file, "w") as f:
+            f.write("volume = 0\nautostart_station = 12\n")
+    remember()
+    said.clear()
+    win.pandora_connect()
+    run(1.5)
+    check(win.player is win.pandora and win.playing and win.playing["name"] == "Jazz"
+          and "Going on with Jazz." in said, "opening Pandora: the window knows what plays", said)
+    check("Somebody, A song" in win.status.get_text(), "and shows the song", win.status.get_text())
+    got = loud()
+    check(near(got, full * 0.6 ** 3), "at the one volume", got)
+    win.volume(-5)
+    win.volume(5)
+    win.pandora_play(1)
+    run(1)
+    check(win.playing["name"] == "Blues" and open("/tmp/typed").read() == "s1\n",
+          "another station is really picked", (win.playing, open("/tmp/typed").read()))
+    win.stop(quiet=True)
+    run(1)
+
+    # Something else plays: Pandora stays quiet until a station is picked.
+    remember()
+    win.start_player(tone, "Tone", {"name": "Tone", "service": "file"})
+    run(1)
+    said.clear()
+    win.pandora_connect()
+    run(1.5)
+    check(win.playing["name"] == "Tone" and not win.pandora.playing and "autostart" not in open(state_file).read(),
+          "opened while something else plays: it stays quiet", said)
+    win.pandora_play(0)
+    run(1.5)
+    check(win.player is win.pandora and win.playing["name"] == "Jazz", "until a station is picked", said[-2:])
+    win.stop(quiet=True)
+    run(0.5)
 
     # The sound output changed while something plays: never at full.
     win.start_player(tone, "Tone", {"name": "Tone", "service": "file"})
