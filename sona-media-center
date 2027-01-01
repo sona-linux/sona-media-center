@@ -64,6 +64,8 @@ DOWNLOADS = os.path.expanduser("~/Podcasts")
 # folder of its own, so a pianobar you set up yourself is left alone.
 PIANOBAR_HOME = CONFIG_DIR
 PIANOBAR_CONFIG = os.path.join(PIANOBAR_HOME, "pianobar", "config")
+# What pianobar itself remembers: its volume, in decibels, and the station.
+PIANOBAR_STATE = os.path.join(PIANOBAR_HOME, "pianobar", "state")
 # The small program pianobar runs on each event (a song starts, the
 # stations arrive). It passes them on to this window. The Nix package
 # puts it next to this program.
@@ -4859,11 +4861,12 @@ class StreamVolume:
                     tries = 0
                     continue
                 # Between two songs there may be no sound to set for a moment.
-                if done or tries >= 12:
+                if done or tries >= 80:
                     self.working = False
                     return
             tries += 1
-            time.sleep(0.25)
+            # Often at first: a new song is not to be heard at another volume.
+            time.sleep(0.04 if tries < 50 else 0.1)
 
 
 # ---------- pianobar: Pandora ----------
@@ -4921,6 +4924,41 @@ def pandora_forget():
         pass
 
 
+def pianobar_own_volume():
+    """Put pianobar's own volume back to normal, before it is started, and
+    say what it was, in decibels. It keeps what older versions of this window
+    turned it to, for ever; far down, the volume set in the sound system could
+    not make it loud any more."""
+    try:
+        with open(PIANOBAR_STATE) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return 0
+    was = 0
+    for i, line in enumerate(lines):
+        name, _, value = line.partition("=")
+        if name.strip() == "volume":
+            try:
+                was = int(value)
+            except ValueError:
+                pass
+            lines[i] = "volume = 0"
+    if was:
+        try:
+            with open(PIANOBAR_STATE, "w") as f:
+                f.write("\n".join(lines) + "\n")
+        except OSError:
+            return 0
+    return was
+
+
+def as_loud(percent, decibels):
+    """The sound system's percent that is as loud as this percent of a sound
+    that was turned down (or up) by this many decibels. Its percents are
+    cubic: half is 18 decibels less."""
+    return max(1, min(130, round(percent * 10 ** (decibels / 60))))
+
+
 class Pianobar:
     """pianobar running Pandora, with its keys typed into it by this
     window and its events read back through a pipe. on_event is called with
@@ -4948,6 +4986,11 @@ class Pianobar:
         env = dict(os.environ, XDG_CONFIG_HOME=PIANOBAR_HOME,
                    SONA_MEDIA_EVENTS=self.fifo)
         self.write_event_setting()
+        if shutil.which("pactl"):
+            was = pianobar_own_volume()
+            if was:
+                # As loud as it was, not suddenly at full volume.
+                volume = as_loud(100 if volume is None else volume, was)
         parent = os.getpid()
         self.proc = subprocess.Popen(
             ["pianobar"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -11436,6 +11479,9 @@ def run_gui():
                 self.fill(self.pd_list, [], "Signing in to Pandora.")
             try:
                 self.pandora = Pianobar(GLib, self.on_pandora, self.prefs.get("pandora_volume"))
+                if self.pandora.vol != self.prefs.get("pandora_volume"):
+                    self.prefs["pandora_volume"] = self.pandora.vol
+                    save_json(PREFS, self.prefs)
             except OSError as e:
                 self.pandora = None
                 self.say(f"Couldn't start Pandora: {e}")
