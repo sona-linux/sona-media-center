@@ -64,6 +64,8 @@ DOWNLOADS = os.path.expanduser("~/Podcasts")
 # folder of its own, so a pianobar you set up yourself is left alone.
 PIANOBAR_HOME = CONFIG_DIR
 PIANOBAR_CONFIG = os.path.join(PIANOBAR_HOME, "pianobar", "config")
+# What pianobar itself remembers: its volume, in decibels, and the station.
+PIANOBAR_STATE = os.path.join(PIANOBAR_HOME, "pianobar", "state")
 # The small program pianobar runs on each event (a song starts, the
 # stations arrive). It passes them on to this window. The Nix package
 # puts it next to this program.
@@ -142,7 +144,8 @@ While something plays, from anywhere in the window:
   Control+I says what is playing.
   Control+Shift+C copies the address of what is playing, to send to
   someone (a station's stream, a video, a Spotify song or an episode).
-  Control+Up and Control+Down change the volume.
+  Control+Up and Control+Down change the volume: one for everything, from
+  radio to Pandora and Spotify.
   Control+N: the next song (Pandora), or the next track or part.
   Control+B: back a track or part.
   Control+T: the sleep timer.
@@ -1281,6 +1284,24 @@ class OneStream:
         except (OSError, subprocess.TimeoutExpired):
             return False
         return any(line.split("\t")[1:2] == [self.SINK] for line in out.splitlines())
+
+    def move(self, target=None):
+        """Let its stream go to another output (None: the usual one), without
+        taking it away: when it goes, the sound system pauses what plays.
+        False if that could not be done."""
+        try:
+            out = subprocess.run(["pactl", "-f", "json", "list", "sink-inputs"], capture_output=True,
+                                 text=True, timeout=5).stdout
+            stream = next(str(s["index"]) for s in json.loads(out or "[]")
+                          if (s.get("properties") or {}).get("node.name") == self.STREAM)
+            done = subprocess.run(["pactl", "move-sink-input", stream, target or "@DEFAULT_SINK@"],
+                                  capture_output=True, timeout=5).returncode == 0
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration,
+                subprocess.TimeoutExpired):
+            return False
+        if done:
+            self.target = target
+        return done
 
     def active(self):
         """Whether the players should play into it now."""
@@ -3956,6 +3977,8 @@ class Mpv:
         self.want_volume = volume
         self.send("set_property", "volume", volume)
 
+    level = set_volume
+
     def stop(self, now=False):
         """Stop playing. now: the window is closing, so end mpv before
         returning instead of leaving it to a timer."""
@@ -4078,6 +4101,10 @@ class Vlc:
             elif number > 0 and not self.duration:
                 self.duration = float(number)
         return True
+
+    def level(self, percent):
+        self.vol = int(percent)
+        self.set_volume()
 
     def set_volume(self):
         # VLC counts 256 as full volume.
@@ -4814,12 +4841,12 @@ def free_fetch(files, work, progress, should_stop, who):
 
 
 class StreamVolume:
-    """The volume of the sound a program is playing, by its process number,
-    set in the sound system. It is heard at once: a program's own volume may
+    """The volume of the sound a program is playing, by its process number (or
+    the name of its stream), set in the sound system. It is heard at once: a program's own volume may
     come before the seconds of sound it keeps ready (pianobar's five)."""
 
-    def __init__(self, pid):
-        self.pid = str(pid)
+    def __init__(self, pid=None, node=None):
+        self.key, self.value = ("application.process.id", str(pid)) if node is None else ("node.name", node)
         self.lock = threading.Lock()
         self.wanted = None        # percent
         self.working = False
@@ -4828,7 +4855,7 @@ class StreamVolume:
         out = subprocess.run(["pactl", "-f", "json", "list", "sink-inputs"],
                              capture_output=True, text=True, timeout=5).stdout
         return [str(s["index"]) for s in json.loads(out or "[]")
-                if str((s.get("properties") or {}).get("application.process.id")) == self.pid]
+                if str((s.get("properties") or {}).get(self.key)) == self.value]
 
     def set(self, percent):
         """In the background, so that the window never waits for it. Of many
@@ -4859,11 +4886,12 @@ class StreamVolume:
                     tries = 0
                     continue
                 # Between two songs there may be no sound to set for a moment.
-                if done or tries >= 12:
+                if done or tries >= 80:
                     self.working = False
                     return
             tries += 1
-            time.sleep(0.25)
+            # Often at first: a new song is not to be heard at another volume.
+            time.sleep(0.04 if tries < 50 else 0.1)
 
 
 # ---------- pianobar: Pandora ----------
@@ -4921,6 +4949,55 @@ def pandora_forget():
         pass
 
 
+def pianobar_own_volume():
+    """Put pianobar's own volume back to normal, before it is started, and
+    say what it was, in decibels. It keeps what older versions of this window
+    turned it to, for ever; far down, the volume set in the sound system could
+    not make it loud any more."""
+    try:
+        with open(PIANOBAR_STATE) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return 0
+    was = 0
+    for i, line in enumerate(lines):
+        name, _, value = line.partition("=")
+        if name.strip() == "volume":
+            try:
+                was = int(value)
+            except ValueError:
+                pass
+            lines[i] = "volume = 0"
+    if was:
+        try:
+            with open(PIANOBAR_STATE, "w") as f:
+                f.write("\n".join(lines) + "\n")
+        except OSError:
+            return 0
+    return was
+
+
+def pianobar_forget_station():
+    """pianobar goes on with the last station by itself when it is started.
+    Not this time: another one was picked, or something else is playing."""
+    try:
+        with open(PIANOBAR_STATE) as f:
+            lines = f.read().splitlines()
+        kept = [ln for ln in lines if ln.partition("=")[0].strip() != "autostart_station"]
+        if kept != lines:
+            with open(PIANOBAR_STATE, "w") as f:
+                f.write("\n".join(kept) + "\n")
+    except OSError:
+        pass
+
+
+def as_loud(percent, decibels):
+    """The sound system's percent that is as loud as this percent of a sound
+    that was turned down (or up) by this many decibels. Its percents are
+    cubic: half is 18 decibels less."""
+    return max(1, min(130, round(percent * 10 ** (decibels / 60))))
+
+
 class Pianobar:
     """pianobar running Pandora, with its keys typed into it by this
     window and its events read back through a pipe. on_event is called with
@@ -4928,7 +5005,8 @@ class Pianobar:
     Pandora can't be reached to sign in, ("song", dict), ("paused", bool),
     ("message", text), ("rated", text) and ("ended", message or None)."""
 
-    def __init__(self, glib, on_event, volume=None):
+    def __init__(self, glib, on_event, volume=None, full=False):
+        """full: the whole window has one volume, and this plays at 100."""
         self.glib = glib
         self.on_event = on_event
         self.stations = None      # None until Pandora sends them
@@ -4948,6 +5026,11 @@ class Pianobar:
         env = dict(os.environ, XDG_CONFIG_HOME=PIANOBAR_HOME,
                    SONA_MEDIA_EVENTS=self.fifo)
         self.write_event_setting()
+        if shutil.which("pactl"):
+            was = pianobar_own_volume()
+            if was and not full:
+                # As loud as it was, not suddenly at full volume.
+                volume = as_loud(100 if volume is None else volume, was)
         parent = os.getpid()
         self.proc = subprocess.Popen(
             ["pianobar"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -5058,6 +5141,9 @@ class Pianobar:
                 index, self.pending = self.pending, None
                 self.choose(index)
         elif kind == "songstart":
+            # It may have gone on with the last station by itself; then it
+            # never asks which one, and another is picked with its s key.
+            self.chosen = True
             self.playing = True
             self.paused = False
             self.on_event(self, "song", {
@@ -5071,8 +5157,10 @@ class Pianobar:
                                         "songshelf": "Won't play this song for a month."}[kind])
             else:
                 self.on_event(self, "message", f"Pandora didn't take that: {problem}")
-        elif kind == "stationfetchplaylist" and not ok:
-            self.on_event(self, "message", f"Pandora couldn't get songs for this station: {problem}")
+        elif kind == "stationfetchplaylist":
+            self.chosen = True
+            if not ok:
+                self.on_event(self, "message", f"Pandora couldn't get songs for this station: {problem}")
         elif kind == "songfinish":
             pass
 
@@ -5087,7 +5175,14 @@ class Pianobar:
             self.type(f"{index}\n")
         else:
             # s asks for the station again, from the list pianobar has.
+            if self.paused:
+                self.hush(False)
             self.type(f"s{index}\n")
+
+    def hush(self, on=True):
+        """Paused, or not, without a word."""
+        self.paused = on
+        self.type("S" if on else "P")
 
     def pause(self):
         """Pause, or carry on. pianobar's own keys for each (S and P), not
@@ -5124,6 +5219,10 @@ class Pianobar:
         self.vol = int(max(0, min(130, (100 if self.vol is None else self.vol) + step)))
         self.stream.set(self.vol)
         self.on_event(self, "volume", self.vol)
+
+    def level(self, percent):
+        self.vol = int(percent)
+        self.same_volume()
 
     def same_volume(self):
         """A new song may come as a new sound: it gets the volume too."""
@@ -6020,6 +6119,9 @@ class Librespot:
 
     def volume(self, step):
         self.send("POST", "/player/volume", {"volume": int(step), "relative": True})
+
+    def level(self, percent):
+        self.send("POST", "/player/volume", {"volume": int(min(100, percent))})
 
     def stop(self, now=False):
         """Stop playing. now: end go-librespot itself (the window closing)."""
@@ -7842,6 +7944,14 @@ APPLE_VOLUME_JS = """((m, step) => {
 })(MusicKit.getInstance(), %STEP%)"""
 
 
+# ... and set to one level.
+APPLE_LEVEL_JS = """((m, v) => {
+  const s = window.__sonaMix;
+  if (s && s.base !== null) s.base = v; else m.volume = v;
+  return 'ok';
+})(MusicKit.getInstance(), %LEVEL%)"""
+
+
 def apple_mix_js(fade):
     """Smooth endings on (fade seconds) or off (0)."""
     return f"{APPLE_MIX_JS}({max(0.0, float(fade))})"
@@ -8186,6 +8296,9 @@ class AppleWeb:
 
     def volume(self, step):
         self.send(APPLE_VOLUME_JS.replace("%STEP%", str(float(step) / 100)))
+
+    def level(self, percent):
+        self.send(APPLE_LEVEL_JS.replace("%LEVEL%", str(min(1.0, float(percent) / 100))))
 
     def set_mix(self, secs):
         """Smooth endings (Crossfade) on for secs seconds, or off with 0."""
@@ -9140,6 +9253,13 @@ def run_gui():
             # Output says.
             self.one_stream = OneStream()
             self.one_stream.start(self.chosen_output())
+            # One volume for everything, on that stream. The players all
+            # play at 100 into it.
+            self.master = StreamVolume(node=OneStream.STREAM)
+            self.was_one = self.one_volume()
+            if self.was_one:
+                self.master.set(self.prefs.get("volume", 80))
+            GLib.timeout_add(500, self.watch_one_volume)
             self.use_output()
             self.refresh_favorites()
             # Filled now, like Favorites: the page itself only does its
@@ -10429,6 +10549,7 @@ def run_gui():
             self.wanted = None
             self.queue = []
             self.player = lib
+            self.level_player()
             self.playing = {"name": name, "service": "spotify"}
             self.now = None
             self.asked = None
@@ -10934,7 +11055,7 @@ def run_gui():
                 extra = tuple(extra) + self.player_extras()
             on_event = self.video_event if service == "video" else self.on_mpv
             self.player = kind(GLib, source, title, on_event, start=start,
-                               volume=0 if fade_in else self.prefs.get("volume", 80),
+                               volume=0 if fade_in else self.player_volume(),
                                extra=extra, speed=self.rate)
             self.track_serial += 1
             self.player.retry = None if use_vlc or mpv_only else (
@@ -11066,7 +11187,46 @@ def run_gui():
             self.asked = "pause"
             self.player.pause()
 
+        def one_volume(self):
+            """Whether there is one volume for everything: on Media Center's
+            own output. Where that isn't there, each player has its own."""
+            one = getattr(self, "one_stream", None)
+            return one is not None and one.active() and shutil.which("pactl") is not None
+
+        def player_volume(self):
+            """What the players are to play at."""
+            return 100 if self.one_volume() else self.prefs.get("volume", 80)
+
+        def level_player(self, percent=None):
+            """Put what is playing at a level: full, under the one volume."""
+            player = self.player
+            if player is None or (percent is None and not self.one_volume()):
+                return
+            player.level(100 if percent is None else percent)
+            if percent is None and isinstance(player, (Librespot, AppleWeb)):
+                # Once more when it plays: before that it may not listen.
+                GLib.timeout_add_seconds(3, lambda: (self.player is player and self.one_volume()
+                                                     and player.level(100)) and False)
+
+        def watch_one_volume(self):
+            """The own output should never go while something plays. If it
+            does, the players are on the usual output, at full: they get the
+            volume that was chosen at once."""
+            now = self.one_volume()
+            if self.was_one and not now:
+                self.level_player(self.prefs.get("volume", 80))
+                self.use_output()
+            self.was_one = now
+            return True
+
         def volume(self, step):
+            if self.one_volume():
+                vol = int(max(0, min(130, self.prefs.get("volume", 80) + step)))
+                self.prefs["volume"] = vol
+                save_json(PREFS, self.prefs)
+                self.master.set(vol)
+                self.say(f"Volume {vol}.")
+                return
             if self.player is None:
                 self.say("Nothing is playing.")
                 return
@@ -11434,8 +11594,15 @@ def run_gui():
                 self.say("Signing in to Pandora.")
             if not self.pandora_stations:
                 self.fill(self.pd_list, [], "Signing in to Pandora.")
+            if station is not None or self.player is not None:
+                pianobar_forget_station()
             try:
-                self.pandora = Pianobar(GLib, self.on_pandora, self.prefs.get("pandora_volume"))
+                one = self.one_volume()
+                self.pandora = Pianobar(GLib, self.on_pandora, 100 if one else self.prefs.get("pandora_volume"),
+                                        full=one)
+                if not one and self.pandora.vol != self.prefs.get("pandora_volume"):
+                    self.prefs["pandora_volume"] = self.pandora.vol
+                    save_json(PREFS, self.prefs)
             except OSError as e:
                 self.pandora = None
                 self.say(f"Couldn't start Pandora: {e}")
@@ -11449,6 +11616,7 @@ def run_gui():
                 self.stop(quiet=True)
             name = self.pandora_stations[index] if index < len(self.pandora_stations) else ""
             self.player = self.pandora
+            self.level_player()
             self.playing = {"name": name or "Pandora", "service": "pandora"}
             self.now = None
             self.say(f"Starting {name}." if name else "Starting Pandora.")
@@ -11516,7 +11684,16 @@ def run_gui():
                     text += f", from {data['album']}"
                 if data["liked"]:
                     text += ", liked"
-                if self.player is not bar:
+                if self.player is None:
+                    # pianobar went on with the last station when Pandora was
+                    # opened: it is what this window plays now.
+                    self.player = bar
+                    self.level_player()
+                    self.playing = {"name": data["station"] or "Pandora", "service": "pandora"}
+                    self.say(f"Going on with {self.playing['name']}.")
+                elif self.player is not bar:
+                    # Something else was started meanwhile: not both at once.
+                    bar.hush()
                     return
                 self.now = text
                 station = data["station"] or self.playing.get("name", "Pandora")
@@ -13488,10 +13665,20 @@ def run_gui():
             self.prefs["output"] = chosen
             save_json(PREFS, self.prefs)
             one = getattr(self, "one_stream", None)
-            if one is not None and one.active():
-                # The players stay on Sona Media Center's own output; its one
-                # stream is made again, going to the new place.
+            # The players stay on Sona Media Center's own output; its one
+            # stream goes to the new place.
+            if one is not None and one.active() and not one.move(self.chosen_output()):
+                # It couldn't be moved, so it is made again. Meanwhile the
+                # players are on the usual output: not at full.
+                self.level_player(self.prefs.get("volume", 80))
+                time.sleep(0.15)
                 one.start(self.chosen_output())
+                self.was_one = self.one_volume()
+                if self.was_one:
+                    thread = self.master.set(self.prefs.get("volume", 80))
+                    if thread is not None:
+                        thread.join(3)
+                    self.level_player()
             self.use_output()
             if one is not None and one.active():
                 where = "now"
@@ -14251,7 +14438,7 @@ def run_gui():
                 f["timer"] = None
                 self.fade_finish()
                 return False
-            old_v, new_v = fade_levels(progress, self.prefs.get("volume", 80))
+            old_v, new_v = fade_levels(progress, self.player_volume())
             f["old"].send("set_property", "volume", old_v)
             f["new"].set_volume(new_v)
             return True
@@ -14266,7 +14453,7 @@ def run_gui():
                 GLib.source_remove(f["timer"])
             f["old"].stop()
             if not stopping and self.player is f["new"]:
-                f["new"].set_volume(float(self.prefs.get("volume", 80)))
+                f["new"].set_volume(float(self.player_volume()))
 
         # ----- right click, a finger held down, or the Menu key on a list -----
         def pointer_menu(self, lb, entries):
@@ -15839,6 +16026,7 @@ def run_gui():
                     return
                 self.stop(quiet=True)
                 self.player = lib
+                self.level_player()
                 first = songs[0]
                 self.playing = {"service": "applemusic", "name": first["name"],
                                 "about": "Apple Music", "link": first.get("link", "")}
@@ -15896,6 +16084,7 @@ def run_gui():
                 return
             self.stop(quiet=True)
             self.player = lib
+            self.level_player()
             self.playing = {"service": "applemusic", "name": item["name"],
                             "about": "Apple Music", "link": item.get("link", "")}
             self.status.set_text(f"Apple Music: {item['name']}")

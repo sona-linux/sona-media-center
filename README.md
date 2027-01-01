@@ -339,6 +339,9 @@ remote control (the DevTools protocol) over a pipe, so no port is opened
 and no other program can use it, and asks the page's MusicKit player to
 play, pause, skip and so on, and what is playing. The window closes when
 Sona Media Center does. Google Chrome must be installed.
+`tests/one-volume-test.py` and `tests/stream-volume-test.py` try the volume, on a
+sound system of their own.
+
 `tests/apple-music-test.py` tries it with a real Chrome and a stand-in for
 Apple's page. Convert Music uses ffprobe to look at a
 file and ffmpeg to convert it, writing a hidden part file that is only
